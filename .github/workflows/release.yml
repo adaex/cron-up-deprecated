@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -25,7 +25,7 @@ jobs:
 
   publish:
     needs: test
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     # trusted publishing：npm 经 GitHub OIDC 验证本 workflow 身份后放行发布，
     # 不再使用长期有效的 NPM_TOKEN。前提（一次性）：npmjs.com 包设置里登记
     # Trusted Publisher = adaex/cron-up + .github/workflows/release.yml。

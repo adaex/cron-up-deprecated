@@ -14,7 +14,7 @@ cd cron-up
 node --test
 ```
 
-测试在隔离环境中运行，不需要安装 cron-up。CI 在 macOS 上分别使用 Node 22、24 运行全部测试
+测试在隔离环境中运行，不需要安装 cron-up。CI 在 Ubuntu 上分别使用 Node 22、24 运行全部隔离测试；macOS 本机运行与大小写不敏感路径测试在 Mac 开发机执行
 
 本机联调仍受根目录 `AGENTS.md` 的使用边界约束。`npm link` 会把开发版链接成全局 `cron-up` 命令，属于全局安装
 

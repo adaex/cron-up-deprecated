@@ -23,7 +23,7 @@ release 工作流只校验 package 版本与 tag 一致，不再把版本号绑�
    ```
 
 4. 等待 `.github/workflows/release.yml` 完成。工作流会：
-   - 在 macOS 上用 Node 22、24 运行测试
+   - 在 Ubuntu 上用 Node 22、24 运行隔离测试
    - 校验 `package.json` 版本与 tag 完全一致
    - 执行 `npm pack --dry-run`
    - 通过 `npm publish --provenance` 发布
