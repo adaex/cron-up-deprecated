@@ -31,12 +31,7 @@ export function mockDeps(t) {
   deps.spawnCodexSession = () => {
     throw new Error('测试未配置 spawnCodexSession 替身');
   };
-  deps.syncHerdrTaskId = (ent) => {
-    delete ent.herdrTaskId;
-    return null;
-  };
-  deps.sessionIdleSeconds = (ent, cur) =>
-    Math.max(0, cur - (ent.herdrActivityAt ?? ent.startedAt ?? cur));
+  deps.sessionCanRecycle = () => true;
   t.after(() => {
     for (const k of Object.keys(deps)) delete deps[k];
     Object.assign(deps, snapshot);

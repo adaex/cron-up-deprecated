@@ -93,41 +93,21 @@ export function creatorSessionAlive(task, liveSids) {
 
 // 认亲：我们启动的根 pid 是不是本目录某个活登记会话的祖先。命中即该预热
 // 已完成登记、是健康会话，返回登记详情（claude 的 pid/sessionId/procStart）；
-// 认不到返回 null（会话还在启动，或卡在提问界面）。
+// 认不到返回 null（会话还在启动，或卡在提问界面）。同终端里主 claude 再拉
+// 起子 claude 时，两者祖先都含 rootPid，按距 rootPid 最近（最浅深度）优先
+// 认回主会话，避免被子进程顶替后在 (a) 误杀整个终端。
 export function claimWarm(details, ws, rootPid) {
   const list = details?.get(ws) ?? [];
-  return list.find((d) => d.ancestors.includes(rootPid)) ?? null;
-}
-
-// 轻量单会话存活检查：按 sessionId 找登记、pid 活、cwd 匹配。轮末死亡复
-// 核用——轮初还活的预热根进程轮中死去时，要区分「真的死了」与「用户在
-// 终端 --resume 接管成裸 claude」（同一 sessionId、新 pid），后者不算会
-// 话退出。
-export function sessionAliveNow(sid, ws) {
-  if (typeof sid !== 'string') return false;
-  let files = [];
-  try {
-    files = fs.readdirSync(deps.paths.sessionDir)
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => path.join(deps.paths.sessionDir, f));
-  } catch {
-    return false;
-  }
-  for (const f of files) {
-    let s;
-    try {
-      s = JSON.parse(fs.readFileSync(f, 'utf-8'));
-    } catch {
-      continue; // 可能正被 Claude Code 就地重写
+  let best = null;
+  let bestDepth = Infinity;
+  for (const d of list) {
+    const depth = d.ancestors.indexOf(rootPid);
+    if (depth >= 0 && depth < bestDepth) {
+      best = d;
+      bestDepth = depth;
     }
-    if (!isPlainObject(s) || s.sessionId !== sid) continue;
-    const pid = parsePid(s.pid);
-    if (pid === null || !deps.alive(pid)) continue;
-    if (typeof s.cwd !== 'string' || !path.isAbsolute(s.cwd)
-        || lexReal(s.cwd) !== ws) continue;
-    return true;
   }
-  return false;
+  return best;
 }
 
 // 读一个登记文件；读不出返回 null。Claude Code 会就地（非原子）重写登
@@ -249,6 +229,5 @@ Object.assign(deps, {
   liveSessionIds,
   creatorSessionAlive,
   claimWarm,
-  sessionAliveNow,
   scanSessions,
 });

@@ -9,7 +9,6 @@ import {
   processTable,
   ancestorChain,
   claimWarm,
-  sessionAliveNow,
   liveSessionIds,
   creatorSessionAlive,
 } from '../src/registry.mjs';
@@ -349,6 +348,18 @@ test('claimWarm matches the registration whose ancestor chain contains the root 
   assert.equal(d.pid, 30);
 });
 
+test('claimWarm prefers the shallowest descendant over nested child claude processes', () => {
+  // 子 claude（pid 12）的登记文件名排在主 claude（pid 90）前面，两者祖先都
+  // 包含根终端 rootPid=10；必须认回深度更浅的主 claude，不能被子进程顶替。
+  const details = new Map([['/w', [
+    claimDetail({ pid: 12, sessionId: 'sess-child', ancestors: [90, 10, 1] }),
+    claimDetail({ pid: 90, sessionId: 'sess-main', ancestors: [10, 1] }),
+  ]]]);
+  const d = claimWarm(details, '/w', 10);
+  assert.equal(d.sessionId, 'sess-main');
+  assert.equal(d.pid, 90);
+});
+
 test('claimWarm returns null when no ancestor chain contains the pid', () => {
   const details = new Map([['/w', [claimDetail({ ancestors: [1] })]]]);
   assert.equal(claimWarm(details, '/w', 10), null);
@@ -358,63 +369,6 @@ test('claimWarm returns null for an unknown workspace', () => {
   const details = new Map([['/w', [claimDetail({ ancestors: [20, 10, 1] })]]]);
   assert.equal(claimWarm(details, '/elsewhere', 10), null);
   assert.equal(claimWarm(new Map(), '/w', 10), null);
-});
-
-// ---- sessionAliveNow：轮末死亡复核的轻量存活检查 ----
-
-async function aliveSetup(t) {
-  const tmp = mkTmp(t);
-  const deps = mockDeps(t);
-  deps.paths = tmpPaths(tmp);
-  const live = new Set();
-  deps.alive = (pid) => live.has(pid);
-  return { tmp, deps, live };
-}
-
-test('sessionAliveNow: live registration matching sid and cwd', async (t) => {
-  const { tmp, deps, live } = await aliveSetup(t);
-  live.add(101);
-  writeJson(path.join(deps.paths.sessionDir, 'a.json'), {
-    kind: 'interactive', pid: 101, sessionId: 'sid-x',
-    cwd: fs.realpathSync(tmp),
-  });
-  assert.equal(sessionAliveNow('sid-x', fs.realpathSync(tmp)), true);
-});
-
-test('sessionAliveNow: dead pid does not count', async (t) => {
-  const { tmp, deps } = await aliveSetup(t);
-  writeJson(path.join(deps.paths.sessionDir, 'a.json'), {
-    kind: 'interactive', pid: 999, sessionId: 'sid-x',
-    cwd: fs.realpathSync(tmp),
-  });
-  assert.equal(sessionAliveNow('sid-x', fs.realpathSync(tmp)), false);
-});
-
-test('sessionAliveNow: mismatched cwd does not count', async (t) => {
-  const { tmp, deps, live } = await aliveSetup(t);
-  live.add(101);
-  writeJson(path.join(deps.paths.sessionDir, 'a.json'), {
-    kind: 'interactive', pid: 101, sessionId: 'sid-x',
-    cwd: fs.realpathSync(tmp),
-  });
-  assert.equal(sessionAliveNow('sid-x', '/somewhere/else'), false);
-});
-
-test('sessionAliveNow: half-written json is skipped and bad sid is false', async (t) => {
-  const { deps, live } = await aliveSetup(t);
-  live.add(101);
-  fs.writeFileSync(path.join(deps.paths.sessionDir, 'bad.json'), '{ truncated');
-  writeJson(path.join(deps.paths.sessionDir, 'ok.json'), {
-    kind: 'interactive', pid: 101, sessionId: 'sid-ok', cwd: '/a',
-  });
-  assert.equal(sessionAliveNow('sid-missing', '/a'), false);
-  assert.equal(sessionAliveNow(123, '/a'), false);
-});
-
-test('sessionAliveNow: missing session directory is false', async (t) => {
-  const { deps } = await aliveSetup(t);
-  deps.paths = { ...deps.paths, sessionDir: '/nonexistent/cron-up-sess-dir' };
-  assert.equal(sessionAliveNow('sid-x', '/a'), false);
 });
 
 // ---- 活会话集合与逐任务创建者谓词 ----

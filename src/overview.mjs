@@ -39,13 +39,9 @@ import {
   fmtMDHM,
 } from './display.mjs';
 
-// entry 此刻是否算「正在承接任务」：根进程活着（启动中或已认亲），或用户
-// --resume 接管后 sid 仍活。冷却/死条目不报「没有会话」。
-function entryHolds(ent, details, ws) {
-  if (!ent) return false;
-  if (deps.trackedAlive(ent)) return true;
-  return typeof ent.sessionId === 'string'
-    && (details.get(ws) ?? []).some((d) => d.sessionId === ent.sessionId);
+// entry 此刻是否算「正在承接 Claude 任务」：非 Codex 条目且根进程仍活着。
+function entryHolds(ent) {
+  return Boolean(ent && ent.executor !== 'codex' && deps.trackedAlive(ent));
 }
 
 // 总览页任务盘点。返回 [告警, 已在告警里说明冷却的 entry 键集合, 本轮发
@@ -102,10 +98,11 @@ function overviewTasks(cfg, cols, details, state) {
           && (!soonest || v.nxt.getTime() < soonest[0].getTime())) {
         soonest = [v.nxt, ws, v.summary, executor];
       }
+      const cur = Math.floor(now.getTime() / 1000);
       if (executor === 'codex') {
-        if (Number.isSafeInteger(ent?.pendingSlot)
-            && !isCooling(ent, Math.floor(now.getTime() / 1000))) {
-          const failures = (ent.fails ?? 0) > 0
+        if (ent?.executor === 'codex' && Number.isSafeInteger(ent.pendingSlot)
+            && !isCooling(ent, cur)) {
+          const failures = !ent.cooldownUntil && (ent.fails ?? 0) > 0
             ? `近期已失败 ${ent.fails} 次；` : '';
           alerts.push(`${ws} 任务 ${key} 的 Codex 终端投递尚未完成，`
             + `${failures}请运行 ${sessionDebugCommand(ent)} 排查`);
@@ -116,19 +113,19 @@ function overviewTasks(cfg, cols, details, state) {
       // 窗口内任务：创建者会话还开着（任务铁定投进它）或我们的预热已在
       // 承接，都不是异常；否则按 entry 的冷却/失败状态给一条可执行的告
       // 警。
-      if (deps.creatorSessionAlive(t, liveSids) || entryHolds(ent, details, ws)) {
+      const claudeEnt = ent?.executor === 'codex' ? null : ent;
+      if (deps.creatorSessionAlive(t, liveSids) || entryHolds(claudeEnt)) {
         continue;
       }
-      if (isCooling(ent, Math.floor(now.getTime() / 1000))) {
-        const cur = Math.floor(now.getTime() / 1000);
-        const eta = cooldownEtaMinutes(ent, cur);
+      if (isCooling(claudeEnt, cur)) {
+        const eta = cooldownEtaMinutes(claudeEnt, cur);
         alerts.push(
           `${ws} 任务 ${key} 即将执行（或错过待补执行），但预热连续失败 `
-          + `${ent.fails ?? '?'} 次正处冷却中，约 ${eta} 分钟后自动重试；`
-          + `请运行 ${sessionDebugCommand(ent)} 排查`);
+          + `${claudeEnt.fails ?? '?'} 次正处冷却中，约 ${eta} 分钟后自动重试；`
+          + `请运行 ${sessionDebugCommand(claudeEnt)} 排查`);
         coolingWarned.add(`${ws}\0${key}`);
       } else if (!workspaceConfig.error) {
-        const fails = ent?.fails ?? 0;
+        const fails = !claudeEnt?.cooldownUntil ? (claudeEnt?.fails ?? 0) : 0;
         const streak = fails > 0 ? `，近期已失败 ${fails} 次` : '';
         alerts.push(`${ws} 任务 ${key} 即将执行（或错过待补执行）${streak}，`
           + '但当前没有承接会话，下轮巡检会自动启动预热');
@@ -158,25 +155,17 @@ function overviewTasks(cfg, cols, details, state) {
   return [alerts, coolingWarned, discovered];
 }
 
-function overviewSessions(cols, state, details, suppressCooling, discovered) {
+function overviewSessions(cols, state, suppressCooling, discovered) {
   const alerts = [];
   const cur = Math.floor(Date.now() / 1000);
   const live = [];
-  const detached = [];
   const cooling = [];
-  const dead = [];
   for (const [ws, bucket] of Object.entries(state)) {
     for (const [taskId, ent] of Object.entries(bucket)) {
-      const sidAlive = typeof ent.sessionId === 'string'
-        && (details.get(ws) ?? []).some((d) => d.sessionId === ent.sessionId);
       if (isCooling(ent, cur)) {
         cooling.push([ws, taskId, ent]);
       } else if (deps.trackedAlive(ent)) {
         live.push([ws, taskId, ent]);
-      } else if (sidAlive) {
-        detached.push([ws, taskId, ent]);
-      } else if (ent.executor !== 'codex') {
-        dead.push([ws, taskId]);
       }
     }
   }
@@ -187,11 +176,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
     claudeCount ? `Claude ${claudeCount} 个` : '',
     codexCount ? `Codex ${codexCount} 个` : '',
   ].filter(Boolean).join('、');
-  const stateSummary = [
-    cooling.length ? `冷却 ${cooling.length} 个` : '',
-    detached.length ? `终端接管 ${detached.length} 个` : '',
-    dead.length ? `已失效 ${dead.length} 个` : '',
-  ].filter(Boolean).join('，');
+  const stateSummary = cooling.length ? `冷却 ${cooling.length} 个` : '';
   const tail = [executorSummary, stateSummary].filter(Boolean).join('，');
   const tailPart = tail ? `（${tail}）` : '';
   const describe = ([ws, taskId, ent]) => {
@@ -203,10 +188,6 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
     ? `任务会话：${live.length} 个${tailPart}：`
     : `任务会话：无${tailPart}`;
   deps.print(clip(`${head}${live.map(describe).join('、')}`, cols));
-  for (const [ws, taskId] of detached) {
-    deps.print(`  · ${path.basename(ws)}/${taskId}：已在终端 --resume 接管，`
-      + '巡检不再另拉；该会话关闭后任务恢复自动预热');
-  }
   for (const [ws, taskId, ent] of cooling) {
     if (suppressCooling.has(`${ws}\0${taskId}`)) continue;
     const eta = cooldownEtaMinutes(ent, cur);
@@ -300,13 +281,13 @@ export async function cmdOverview(args) {
       cfg, cols, details, state);
     alerts.push(...taskAlerts);
     // 会话区需要上面产出的冷却抑制集合。
-    alerts.push(...overviewSessions(cols, state, details, coolingWarned, found));
+    alerts.push(...overviewSessions(cols, state, coolingWarned, found));
   }
 
   // 未安装/配置损坏时也可能有残留任务会话，照常展示（没有 discovered
   // 上下文，不做「移出 roots」告警）。
   if (cfg === null || cfgError !== null) {
-    alerts.push(...overviewSessions(cols, state, details, new Set(), null));
+    alerts.push(...overviewSessions(cols, state, new Set(), null));
   }
 
   if (alerts.length) {

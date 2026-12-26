@@ -223,10 +223,29 @@ test('wanted task surfaces recent fail count', async (t) => {
   const s = await setup(t);
   const out = await s.render([soonOneshot()], {
     [WS]: { '00000001': {
-      pid: null, fails: 2, deadSince: Math.floor(Date.now() / 1000) } },
+      pid: null, fails: 2, startedAt: Math.floor(Date.now() / 1000) } },
   });
   assert.ok(out.includes('下轮巡检会自动启动预热'));
   assert.ok(out.includes('近期已失败 2 次'));
+});
+
+test('wanted task ignores expired cooldown fails and leftover Codex entries', async (t) => {
+  const s = await setup(t);
+  const expired = await s.render([soonOneshot()], {
+    [WS]: { '00000001': {
+      pid: null, fails: 3, cooldownUntil: Math.floor(Date.now() / 1000) - 60 } },
+  });
+  assert.ok(expired.includes('下轮巡检会自动启动预热'), expired);
+  assert.ok(!expired.includes('近期已失败 3 次'), expired);
+
+  const codexLeftover = await s.render([soonOneshot()], {
+    [WS]: { '00000001': {
+      executor: 'codex', pid: null, fails: 3,
+      cooldownUntil: Math.floor(Date.now() / 1000) + 900 } },
+  });
+  assert.ok(codexLeftover.includes('下轮巡检会自动启动预热'), codexLeftover);
+  assert.ok(!codexLeftover.includes('预热连续失败'), codexLeftover);
+  assert.ok(codexLeftover.includes('Codex 投递连续失败 3 次'), codexLeftover);
 });
 
 test('pending task during cooldown gets one combined alert', async (t) => {
@@ -327,21 +346,6 @@ test('missing config still shows sessions', async (t) => {
   assert.ok(out.includes('冷却 1 个'));
 });
 
-test('detached (resume) entries are listed separately, not as live or dead', async (t) => {
-  const s = await setup(t);
-  s.scene.details = new Map([[WS, [sessionDetail({
-    pid: 999, sessionId: 'resumed-sid',
-  })]]]);
-  const out = await s.render(null, {
-    [WS]: { '00000001': {
-      ws: WS, taskId: '00000001', pid: null,
-      procStart: 'start-gone', sessionId: 'resumed-sid', fails: 0 } },
-  });
-  assert.ok(out.includes('终端接管 1 个'));
-  assert.ok(out.includes('--resume 接管'));
-  assert.ok(!out.includes('已失效'));
-});
-
 test('live warmup outside scan scope is flagged', async (t) => {
   const s = await setup(t);
   s.deps.discover = () => [];
@@ -363,7 +367,7 @@ test('live warmup inside scan scope is not flagged', async (t) => {
   assert.ok(!out.includes('已不在巡检范围'));
 });
 
-test('live warmups show task id, pid and age; dead entries counted', async (t) => {
+test('live warmups show task id, pid and age without dead noise', async (t) => {
   const s = await setup(t);
   const me = process.pid;
   // 630 而非 600：渲染前会流逝几毫秒，避开分钟边界。
@@ -378,7 +382,7 @@ test('live warmups show task id, pid and age; dead entries counted', async (t) =
   assert.ok(out.includes('/00000001'));
   assert.ok(out.includes(`pid ${me}`));
   assert.ok(out.includes('已运行 10 分钟'));
-  assert.ok(out.includes('已失效 1 个'));
+  assert.ok(!out.includes('已失效'));
 });
 
 test('hand-edited state types render without crashing', async (t) => {

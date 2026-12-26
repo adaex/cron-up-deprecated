@@ -250,21 +250,17 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
         claudePid: '100', sessionId: 'sid-1', unknownField: 'drop',
         procStart: 'Mon Jan 1 00:00:00 2026',
         claudeProcStart: 'Tue Jan 2 00:00:00 2026',
-        notified: true, deadSince: 55,
-        herdr: 't7', herdrTaskId: '554e2879',
-        herdrActivity: 'hash',
-        herdrActivityAt: '99', sig: 'stable-task-signature',
+        herdr: 't7', sig: 'stable-task-signature',
         executor: 'codex', pendingSlot: '1000', deliveredSlot: 2000,
       },
     },
     '/b': {
       // 坏值字段该删的删：非法 pid→null、非法 claudePid→删字段、布尔冒
-      // 充整型→删字段、空串/非字符串身份字段→删字段、布尔标记非布尔→删。
+      // 充整型→删字段、空串/非字符串身份字段→删字段。
       '00000003': {
         pid: -5, claudePid: 'abc', startedAt: true, fails: 1.7,
-        sessionId: '', procStart: '', notified: 'yes',
-        herdr: '', herdrTaskId: [], sig: '',
-        herdrActivity: [], herdrActivityAt: 'bad',
+        sessionId: '', procStart: '',
+        herdr: '', sig: '',
         executor: 'claude', pendingSlot: true, deliveredSlot: 'bad',
       },
     },
@@ -278,13 +274,8 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
   assert.equal(a.claudePid, 100);
   assert.equal(a.sessionId, 'sid-1');
   assert.equal('unknownField' in a, false, '未识别字段不进入当前 state');
-  assert.equal(a.deadSince, 55);
-  assert.equal(a.notified, true);
   assert.equal(a.herdr, 't7');
-  assert.equal(a.herdrTaskId, '554e2879');
   assert.equal(a.sig, 'stable-task-signature');
-  assert.equal(a.herdrActivity, 'hash');
-  assert.equal(a.herdrActivityAt, 99);
   assert.equal(a.executor, 'codex');
   assert.equal(a.pendingSlot, 1000);
   assert.equal(a.deliveredSlot, 2000);
@@ -297,12 +288,8 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
   assert.equal(Math.trunc(b.fails), 1);
   assert.equal('sessionId' in b, false);
   assert.equal('procStart' in b, false);
-  assert.equal('notified' in b, false);
   assert.equal('herdr' in b, false);
-  assert.equal('herdrTaskId' in b, false);
   assert.equal('sig' in b, false);
-  assert.equal('herdrActivity' in b, false);
-  assert.equal('herdrActivityAt' in b, false);
   assert.equal('executor' in b, false);
   assert.equal('pendingSlot' in b, false);
   assert.equal('deliveredSlot' in b, false);

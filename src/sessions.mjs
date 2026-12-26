@@ -4,7 +4,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 
 import { deps, ExitError, isExecutableFile } from './internals.mjs';
 import {
@@ -140,38 +139,6 @@ export function ensureHerdrAnchor(hc, cwd = HERDR_ANCHOR_CWD) {
   return { ...launched, ...(titleError ? { titleError } : {}) };
 }
 
-// 周期任务 id 改小后，把既有 Herdr 终端的机器标签同步到新 taskId。state
-// 只在旧标签与 taskId 不同时保存 herdrTaskId：同步失败时停止前身份核对仍按
-// 旧标签进行；标签确认一致后删除该字段，读取方直接回退到 taskId。
-// 返回 null 表示标签已经确认是目标值，否则返回可供日志展示的失败原因。
-export function syncHerdrTaskId(ent) {
-  const target = ent?.taskId;
-  if (typeof target !== 'string' || target === '') return '目标任务 id 无效';
-  if (typeof ent?.herdr !== 'string') return '缺少 Herdr 终端地址';
-  const hc = deps.findHerdr();
-  if (!hc) return '未找到 hc 命令';
-  const { result, terminal } = herdrTerminal(hc, 'get', ent.herdr);
-  if (!terminal) return herdrResultDetail(result);
-  if (terminal.pid !== ent.pid || terminal.cwd !== ent.ws) {
-    return '终端 pid 或工作区与 state 不一致';
-  }
-  const current = terminal.labels?.['cron-up'];
-  if (current === target) {
-    // 覆盖「标签已写、state 尚未落盘就进程退出」的恢复窗口。
-    delete ent.herdrTaskId;
-    return null;
-  }
-  const expected = ent.herdrTaskId ?? ent.taskId;
-  if (current !== expected) {
-    return `终端任务标签 ${String(current)} 与预期 ${expected} 不一致`;
-  }
-  const labelled = deps.execFile(hc, ['label', ent.herdr, `cron-up=${target}`],
-    { timeout: 5000 });
-  if (labelled.status !== 0) return herdrResultDetail(labelled);
-  delete ent.herdrTaskId;
-  return null;
-}
-
 // get 与 kill 都以 --json 返回完整 Terminal；run/ls 的 JSON 只是摘要，不能
 // 用它们替代这里的身份查询。kill 会等待停止结束并返回最终 state。
 function herdrTerminal(hc, command, address, timeout = 5000) {
@@ -273,8 +240,8 @@ export function spawnCodexSession(ws, taskId, model, prompt) {
 }
 
 // 核对当前进程指纹与 Herdr 元数据后用 hc kill。pid 必须大于 1，避免
-// 0/-1 等广播语义。detached（用户 resume 接管）时 trackedAlive 为 false，
-// 绝不碰用户的裸 claude。
+// 0/-1 等广播语义。用户在终端 --resume 时根进程已死，trackedAlive 为
+// false，绝不碰用户的裸 claude。
 export function stopSession(ent) {
   const pid = ent?.pid;
   if (!Number.isSafeInteger(pid) || pid <= 1 || !deps.trackedAlive(ent)) return true;
@@ -283,12 +250,10 @@ export function stopSession(ent) {
   if (!hc) return false;
   const { terminal } = herdrTerminal(hc, 'get', ent.herdr);
   // 地址、pid、工作区和机器标签必须同时吻合，根 pid 指纹已在上面核验。
-  // 自动改小任务 id 后标签同步可能失败，此时仍以最后确认的旧标签为准；
   // 锚点不是任务，使用独立标签，不占用任务 id。
-  const taskId = ent.herdrTaskId ?? ent.taskId;
   const labelMatches = ent.kind === 'anchor'
     ? terminal?.labels?.[HERDR_ANCHOR_KEY] === '1'
-    : terminal?.labels?.['cron-up'] === taskId;
+    : terminal?.labels?.['cron-up'] === ent.taskId;
   if (!terminal || terminal.pid !== pid || terminal.cwd !== ent.ws || !labelMatches) {
     return !deps.alive(pid);
   }
@@ -296,31 +261,17 @@ export function stopSession(ent) {
   return killed?.state === 'finished' || !deps.alive(pid);
 }
 
-// 只在换代候选分支调用：working、缺少终端地址或读取失败都保守视为活跃；
-// 否则用可见界面摘要判断静默。
-export function sessionIdleSeconds(ent, cur) {
-  const hc = typeof ent.herdr === 'string' ? deps.findHerdr() : null;
-  if (!hc) {
-    ent.herdrActivityAt = cur;
-    return 0;
-  }
+// 周期任务进入下一代预热窗口前，检查上一代是否已经空闲可关闭：缺少终端
+// 地址、查询失败、pid 不吻合或 Herdr 报告 working 时保守视为仍在执行，不
+// 打断；否则允许当轮换代。
+export function sessionCanRecycle(ent) {
+  const hc = typeof ent?.herdr === 'string' ? deps.findHerdr() : null;
+  if (!hc) return false;
   const { terminal } = herdrTerminal(hc, 'get', ent.herdr);
-  if (!terminal || terminal.pid !== ent.pid || terminal.status?.state === 'working') {
-    ent.herdrActivityAt = cur;
-    return 0;
-  }
-  const result = deps.execFile(hc, ['read', ent.herdr], { timeout: 5000 });
-  if (result.status !== 0) {
-    ent.herdrActivityAt = cur;
-    return 0;
-  }
-  const fingerprint = createHash('sha256').update(result.stdout ?? '').digest('hex');
-  if (fingerprint !== ent.herdrActivity) {
-    ent.herdrActivity = fingerprint;
-    ent.herdrActivityAt = cur;
-  }
-  ent.herdrActivityAt ??= ent.startedAt ?? cur;
-  return Math.max(0, cur - ent.herdrActivityAt);
+  if (!terminal || terminal.pid !== ent.pid) return false;
+  const state = typeof terminal.status === 'string'
+    ? terminal.status : terminal.status?.state;
+  return state !== 'working';
 }
 
 function terminalRecord(address, terminal) {
@@ -429,11 +380,10 @@ Object.assign(deps, {
   trackedAlive,
   findHerdr,
   ensureHerdrAnchor,
-  syncHerdrTaskId,
   spawnSession,
   spawnCodexSession,
   stopSession,
-  sessionIdleSeconds,
+  sessionCanRecycle,
   getHerdrTerminal,
   listHerdrTerminals,
   findHerdrOrphan,

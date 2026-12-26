@@ -9,13 +9,12 @@ import {
   patrolWorkspace,
   releaseRunLock,
 } from '../src/patrol.mjs';
+import { sessionCanRecycle } from '../src/sessions.mjs';
 import { taskSig } from '../src/tasks.mjs';
 import {
   WARMUP_GRACE_SECONDS,
   FAIL_LIMIT,
   COOLDOWN_SECONDS,
-  FAIL_TTL_SECONDS,
-  SESSION_RECYCLE_IDLE_SECONDS,
 } from '../src/constants.mjs';
 import {
   mkTmp,
@@ -190,8 +189,11 @@ async function setupMachine(t, { realDiscover = false } = {}) {
     spawnLog: logs,
     patrolLogs,
   };
-  m.setIdle = (taskId, ageSec, cur = T0) => {
-    m.bucket[taskId].herdrActivityAt = cur - ageSec;
+  const busy = new Set();
+  deps.sessionCanRecycle = (ent) => !busy.has(ent.taskId);
+  m.setBusy = (taskId, active = true) => {
+    if (active) busy.add(taskId);
+    else busy.delete(taskId);
   };
 
   if (realDiscover) {
@@ -423,15 +425,16 @@ test('Codex delivered state follows automatic task ID migration', async (t) => {
   assert.equal(m.codexLog.length, 1);
 });
 
-test('Codex terminal is recycled when its task disappears', async (t) => {
+test('Codex terminal stays alive and stops tracking when its task disappears', async (t) => {
   const m = await setupCodexMachine(t);
-  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '删除后回收' })]);
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '删除后保留终端' })]);
   await m.patrol();
   const first = m.spawns[0];
   await m.patrol(T0, []);
-  assert.equal(m.alive.has(first.rootPid), false);
+  assert.equal(m.alive.has(first.rootPid), true, '任务消失不自动关闭存活终端');
   assert.deepEqual(m.bucket, {});
   assert.equal(m.codexLog.length, 1, '任务清空后不重新投递');
+  assert.ok(m.patrolLogs.some((l) => l.includes('停止跟踪') && l.includes('保留会话运行')));
 });
 
 test('Codex delivered marker survives terminal exit in persisted state', async (t) => {
@@ -440,11 +443,19 @@ test('Codex delivered marker survives terminal exit in persisted state', async (
   await m.patrol();
   const first = m.spawns[0];
   m.kill(first);
+  m.patrolLogs.length = 0;
   await m.patrol();
   assert.equal(m.codexLog.length, 1, '终端退出不会让同一分钟重新投递');
   const ent = m.state()[m.WS]['00000001'];
   assert.equal(ent.executor, 'codex');
+  assert.equal(ent.pid, null, '退出后落盘清掉已死亡 pid，避免后续轮次重复报退出');
   assert.equal(Number.isSafeInteger(ent.deliveredSlot), true);
+  assert.equal(m.patrolLogs.filter((l) => l.startsWith('会话退出 ')).length, 1);
+
+  m.patrolLogs.length = 0;
+  await m.patrol();
+  assert.equal(m.patrolLogs.filter((l) => l.startsWith('会话退出 ')).length, 0,
+    '同一已退出终端不能在后续巡检中反复报告会话退出');
 });
 
 test('Codex exit log prioritizes a newer pending slot over the old delivery marker', async (t) => {
@@ -564,30 +575,19 @@ test('cross-round reown refreshes process identity under the same session id', a
   assert.equal(m.spawns.length, 1);
 });
 
-test('large recurring ids migrate task state, pending keys and Herdr labels together', async (t) => {
+test('large recurring ids are minified before spawning so sessions start with final small ids', async (t) => {
   const m = await setupMachine(t, { realDiscover: true });
-  const synced = [];
-  m.deps.syncHerdrTaskId = (ent) => {
-    synced.push([ent.herdrTaskId, ent.taskId]);
-    delete ent.herdrTaskId;
-    return null;
-  };
   writeTaskFile(m.WS, [
     makeTask({ id: '554e2879', prompt: '每日补报' }),
     makeTask({ id: '8c9d6c82', prompt: '每周成本' }),
     makeTask({ id: '2e66e7dc', prompt: '双周周报' }),
   ]);
   await m.patrol();
-  assert.deepEqual(m.spawnLog, ['554e2879', '8c9d6c82', '2e66e7dc']);
+  assert.deepEqual(m.spawnLog, ['00000001', '00000002', '00000003']);
   assert.deepEqual(fileTasks(m).map((task) => task.id),
     ['00000001', '00000002', '00000003']);
   assert.deepEqual(Object.keys(m.state()[m.WS]).sort(),
     ['00000001', '00000002', '00000003']);
-  assert.deepEqual(synced, [
-    ['554e2879', '00000001'],
-    ['8c9d6c82', '00000002'],
-    ['2e66e7dc', '00000003'],
-  ]);
   for (const [from, to, summary] of [
     ['554e2879', '00000001', '每日补报'],
     ['8c9d6c82', '00000002', '每周成本'],
@@ -604,30 +604,7 @@ test('large recurring ids migrate task state, pending keys and Herdr labels toge
   assert.equal(second.mtimeNs, first.mtimeNs);
 });
 
-test('stable task signature heals state saved before an id rewrite', async (t) => {
-  const m = await setupMachine(t, { realDiscover: true });
-  const original = makeTask({ id: '554e2879', prompt: '每日补报' });
-  writeTaskFile(m.WS, [original]);
-  await m.patrol();
-  const current = m.state()[m.WS]['00000001'];
-  writeJson(m.deps.paths.statePath, {
-    [m.WS]: {
-      '554e2879': {
-        ...current,
-        taskId: '554e2879',
-        herdrTaskId: '554e2879',
-      },
-    },
-  });
-  await m.patrol();
-  const healed = m.state()[m.WS];
-  assert.ok(Object.hasOwn(healed, '00000001'));
-  assert.ok(!Object.hasOwn(healed, '554e2879'));
-  assert.equal(healed['00000001'].pid, current.pid);
-  assert.equal(m.spawns.length, 1, '崩溃窗口中的旧 state 不应触发换会话');
-});
-
-test('id allocation avoids live state left by a deleted task', async (t) => {
+test('id allocation avoids live state left by a deleted task without killing it', async (t) => {
   const m = await setupMachine(t);
   const stalePid = 4242;
   m.alive.add(stalePid);
@@ -647,32 +624,127 @@ test('id allocation avoids live state left by a deleted task', async (t) => {
   assert.equal(fileTasks(m)[0].id, '00000002');
   assert.equal(m.bucket['00000002'].pid, m.spawns[0].rootPid);
   assert.equal(m.bucket['00000001'], undefined);
-  assert.equal(m.alive.has(stalePid), false, '旧任务会话按删除回收，不接给新任务');
+  assert.equal(m.alive.has(stalePid), true, '旧任务会话不自动关闭，也绝不接给新任务');
 });
 
-test('an edited task refreshes the signature used for crash recovery', async (t) => {
+test('id allocation avoids still-live Herdr terminal of a previously deleted task', async (t) => {
   const m = await setupMachine(t);
-  const previous = makeTask({ id: '554e2879', prompt: '修改前' });
-  const current = { ...previous, prompt: '修改后' };
-  const pid = 4242;
-  m.alive.add(pid);
-  m.bucket[previous.id] = {
+  writeTaskFile(m.WS, [makeTask({ id: '00000001', prompt: '旧周期任务' })]);
+  await m.patrol();
+  const oldRec = m.spawns[0];
+
+  // 第 2 轮：旧任务被删，终端保持存活并从 state 脱管。
+  writeTaskFile(m.WS, []);
+  await m.patrol(T0 + 1);
+  assert.equal(m.alive.has(oldRec.rootPid), true);
+  assert.deepEqual(m.bucket, {});
+
+  // 第 3 轮：新周期任务需要改小号时，查询 Herdr 排除已脱管但仍存活的 00000001。
+  let listed = 0;
+  m.deps.listHerdrTerminals = () => {
+    listed += 1;
+    return [{
+      address: oldRec.herdr,
+      cwd: m.WS,
+      pid: oldRec.rootPid,
+      kind: 'task',
+      taskId: '00000001',
+      state: 'live',
+      title: '旧周期任务',
+    }];
+  };
+  writeTaskFile(m.WS, [makeTask({ id: '554e2879', prompt: '新周期任务' })]);
+  await m.patrol(T0 + 2);
+
+  assert.equal(listed, 1);
+  assert.equal(fileTasks(m)[0].id, '00000002');
+  assert.equal(m.spawns.length, 2);
+  assert.equal(m.bucket['00000002'].pid, m.spawns[1].rootPid);
+  assert.equal(m.alive.has(oldRec.rootPid), true);
+
+  // 第 4 轮：没有任务需要改小号，不再查询 Herdr 终端列表。
+  await m.patrol(T0 + 3);
+  assert.equal(listed, 1, '无需改号时不查询 Herdr 终端列表');
+});
+
+test('Herdr query failure before minify skips id rewrite without dropping pending warmups', async (t) => {
+  const m = await setupMachine(t);
+  m.deps.listHerdrTerminals = () => { throw new Error('hc ls timed out'); };
+  writeTaskFile(m.WS, [makeTask({ id: '554e2879', prompt: '待改号任务', permanent: false })]);
+
+  const pending = await m.patrol();
+
+  assert.equal(fileTasks(m)[0].id, '554e2879', '查不到 Herdr 终端时跳过改号，避免撞号');
+  assert.equal(fileTasks(m)[0].permanent, true, '续期仍照常执行');
+  assert.equal(pending.length, 1, '本轮新拉起的会话仍进入等待登记');
+  assert.ok(m.patrolLogs.some((l) => l.includes('改号前检查 Herdr 终端失败')));
+});
+
+test('delayed minify after a skipped round migrates non-live state to the new small id', async (t) => {
+  const m = await setupCodexMachine(t);
+  const slot = nowAt(T0).getTime();
+  m.bucket['554e2879'] = {
     ws: m.WS,
-    taskId: previous.id,
-    sig: taskSig(previous),
-    pid,
-    procStart: `start-${pid}`,
-    startedAt: T0,
+    taskId: '554e2879',
+    executor: 'codex',
+    pid: null,
+    startedAt: T0 - 30,
+    deliveredSlot: slot,
     fails: 0,
   };
-  writeTaskFile(m.WS, [current]);
+  writeTaskFile(m.WS, [makeTask({ id: '554e2879', cron: cronAt(0, nowAt(T0)) })]);
 
   await m.patrol();
 
-  assert.equal(m.bucket['00000001'].sig, taskSig(current));
+  assert.equal(fileTasks(m)[0].id, '00000001');
+  assert.equal(m.bucket['554e2879'], undefined);
+  assert.equal(m.bucket['00000001']?.deliveredSlot, slot);
+  assert.equal(m.codexLog.length, 0, '搬移已投标记后不重复投递同一落点');
 });
 
-test('same-round stamping never performs an untracked second id migration', async (t) => {
+test('a large recurring task added after initial read is not minified without checking Herdr', async (t) => {
+  const m = await setupMachine(t);
+  writeTaskFile(m.WS, [makeTask({ id: '00000002', prompt: '已有小号', permanent: false })]);
+  let listed = 0;
+  m.deps.listHerdrTerminals = () => {
+    listed += 1;
+    return [{
+      address: 't-detached',
+      cwd: m.WS,
+      pid: 9999,
+      kind: 'task',
+      taskId: '00000001',
+      state: 'live',
+      title: '已脱管旧终端',
+    }];
+  };
+  m.alive.add(9999);
+
+  const originalLoad = m.deps.loadTaskDoc;
+  let loads = 0;
+  m.deps.loadTaskDoc = (file) => {
+    loads += 1;
+    if (file === m.taskfile && loads === 2) {
+      writeTaskFile(m.WS, [
+        makeTask({ id: '00000002', prompt: '已有小号', permanent: false }),
+        makeTask({ id: '554e2879', prompt: '并发新增大号', permanent: false }),
+      ]);
+    }
+    return originalLoad(file);
+  };
+
+  await m.patrol();
+  assert.equal(listed, 0, '初读无需改号时不查 Herdr');
+  assert.ok(fileTasks(m).some((task) => task.id === '554e2879'),
+    '未查 Herdr 排除名单时不得趁 maintain 顺手改号');
+
+  await m.patrol(T0 + 1);
+  assert.equal(listed, 1, '下轮看见大号任务后先查 Herdr 再改号');
+  assert.ok(fileTasks(m).some((task) => task.id === '00000003'),
+    '排除存活旧终端 00000001 与已有 00000002，分配 00000003');
+});
+
+test('concurrent task-file change during initial maintenance defers spawning until clean rewrite', async (t) => {
   const m = await setupMachine(t, { realDiscover: true });
   const original = makeTask({ id: '554e2879' });
   writeTaskFile(m.WS, [original]);
@@ -683,8 +755,7 @@ test('same-round stamping never performs an untracked second id migration', asyn
     const doc = loadTaskDoc(file);
     reads += 1;
     if (file === m.taskfile && reads === 2) {
-      // 首轮维护读到任务后发生并发写入，首轮因此放弃；轮内补盖仍应只盖印，
-      // 不能趁第二次写文件改号而漏掉 state/pending/Herdr 的同步迁移。
+      // 第一步维护读到任务后发生并发写入：本轮暂缓维护与新启动，避免以旧大号启动。
       writeJson(file, doc);
     }
     return doc;
@@ -692,7 +763,7 @@ test('same-round stamping never performs an untracked second id migration', asyn
 
   await m.patrol();
   assert.equal(fileTasks(m)[0].id, original.id);
-  assert.ok(m.state()[m.WS][original.id]);
+  assert.equal(m.spawns.length, 0);
 
   await m.patrol();
   assert.equal(fileTasks(m)[0].id, '00000001');
@@ -844,9 +915,9 @@ test('stuck warmup with a live creator is killed but not respawned', async (t) =
   assert.equal(m.bucket['00000001'], undefined);
 });
 
-// ---- resume 脱离 ----
+// ---- resume 接管 ----
 
-test('resume in terminal detaches: no respawn, no kill; closes → fails reset and respawn', async (t) => {
+test('resume in terminal is respected via creatorSessionAlive; closes → fails reset and respawn', async (t) => {
   const m = await setupMachine(t);
   writeTaskFile(m.WS, [makeTask()]);
   await m.patrol(T0);
@@ -860,15 +931,13 @@ test('resume in terminal detaches: no respawn, no kill; closes → fails reset a
   await m.patrol(T0 + 2);
   assert.equal(m.spawns.length, 1, '不双开');
   assert.ok(m.alive.has(bare), '用户的裸 claude 不被杀');
-  const ent = m.bucket['00000001'];
-  assert.equal(ent.notified, true);
-  assert.equal(ent.sessionId, 'sid-warm');
+  assert.equal(m.bucket['00000001'], undefined, '旧死条目直接清除');
 
-  // 多轮稳定脱离。
+  // 多轮稳定。
   await m.patrol(T0 + 3);
   assert.equal(m.spawns.length, 1);
 
-  // 用户关闭接管会话：清零、重拉。
+  // 用户关闭接管会话：从 0 失败重拉。
   m.closeResume('sid-warm');
   await m.patrol(T0 + 4);
   assert.equal(m.spawns.length, 2);
@@ -925,16 +994,14 @@ function seedWarm(m, task, { startedAt = T0 - 1000, claimed = true,
 test('a fired generation is retained until the next warmup window', async (t) => {
   const m = await setupMachine(t);
   const rec = seedWarm(m, recycleTask());
-  m.setIdle('00000001', SESSION_RECYCLE_IDLE_SECONDS + 10);
   await m.patrol(T0);
   assert.ok(m.alive.has(rec.rootPid));
-  assert.equal(m.spawns.length, 1, '执行后不能按固定静默时长提前换代');
+  assert.equal(m.spawns.length, 1, '未到下一代预热窗口前不提前换代');
 });
 
-test('next warmup stops the old generation and starts its replacement in the same round', async (t) => {
+test('next warmup stops the old generation and starts its replacement on the first hit when not working', async (t) => {
   const m = await setupMachine(t);
   const rec = seedWarm(m, recycleTask());
-  m.setIdle('00000001', SESSION_RECYCLE_IDLE_SECONDS + 10, NEXT_WARMUP);
   const pending = await m.patrol(NEXT_WARMUP);
   assert.ok(!m.alive.has(rec.rootPid));
   assert.equal(m.spawns.length, 2);
@@ -945,17 +1012,17 @@ test('next warmup stops the old generation and starts its replacement in the sam
   assert.ok(m.patrolLogs.some((line) => line.includes('已进入下一次预热窗口')));
 });
 
-for (const [name, over, logAge] of [
+for (const [name, over, isBusy] of [
   ['the previous generation never fired',
-    { lastFiredAt: (T0 - 5000) * 1000 }, SESSION_RECYCLE_IDLE_SECONDS + 10],
-  ['the Herdr screen is fresh', {}, 10],
+    { lastFiredAt: (T0 - 5000) * 1000 }, false],
+  ['the Herdr terminal is still working', {}, true],
   ['there is no separate warmup gap',
-    { cron: '*/5 * * * *' }, SESSION_RECYCLE_IDLE_SECONDS + 10],
+    { cron: '*/5 * * * *' }, false],
 ]) {
   test(`no replacement when ${name}`, async (t) => {
     const m = await setupMachine(t);
     const rec = seedWarm(m, recycleTask(over));
-    m.setIdle('00000001', logAge, NEXT_WARMUP);
+    m.setBusy('00000001', isBusy);
     await m.patrol(NEXT_WARMUP);
     assert.ok(m.alive.has(rec.rootPid));
     assert.equal(m.spawns.length, 1);
@@ -965,14 +1032,77 @@ for (const [name, over, logAge] of [
 test('unregistered spawning session is never recycled by the generation path', async (t) => {
   const m = await setupMachine(t);
   const rec = seedWarm(m, recycleTask(), { claimed: false });
-  m.setIdle('00000001', SESSION_RECYCLE_IDLE_SECONDS + 10, T0);
   await m.patrol(T0);
   assert.ok(m.alive.has(rec.rootPid));
 });
 
+test('invalid workspace config preserves live sessions instead of killing before freezing spawns', async (t) => {
+  // Claude 侧：进入下一次预热窗口时配置损坏，不关上一代活会话。
+  const claude = await setupMachine(t);
+  const rec = seedWarm(claude, recycleTask());
+  fs.writeFileSync(path.join(claude.WS, '.claude', 'cron-up.json'), '{ broken');
+  await claude.patrol(NEXT_WARMUP);
+  assert.equal(claude.alive.has(rec.rootPid), true, '配置损坏时不杀仍在场兜底的 Claude 会话');
+  assert.equal(claude.spawns.length, 1);
+
+  // Codex 侧：配置损坏时不得误判成切回 Claude 而杀掉 Codex 终端或清掉已投标记。
+  const codex = await setupCodexMachine(t);
+  const oneShot = makeTask({
+    id: '7695bcab',
+    recurring: false,
+    permanent: false,
+    cron: cronAt(0, nowAt(T0)),
+    createdAt: (T0 - 600) * 1000,
+    prompt: '一次性 Codex 任务',
+  });
+  writeTaskFile(codex.WS, [oneShot]);
+  await codex.patrol();
+  const codexRec = codex.spawns[0];
+  assert.equal(codex.codexLog.length, 1);
+  fs.writeFileSync(path.join(codex.WS, '.claude', 'cron-up.json'), '{ broken');
+  await codex.patrol(T0 + 1);
+  assert.equal(codex.alive.has(codexRec.rootPid), true, '配置损坏时不误杀 Codex 终端');
+  assert.equal(codex.bucket['7695bcab']?.executor, 'codex');
+  assert.equal(Number.isSafeInteger(codex.bucket['7695bcab']?.deliveredSlot), true);
+  // 修复配置后，原有 deliveredSlot 仍在，不会重复投递。
+  codex.useCodex();
+  await codex.patrol(T0 + 2);
+  assert.equal(codex.codexLog.length, 1);
+});
+
+test('generation replacement integrates raw Herdr get JSON status end-to-end', async (t) => {
+  const m = await setupMachine(t);
+  const rec = seedWarm(m, recycleTask());
+  m.deps.sessionCanRecycle = sessionCanRecycle;
+  m.deps.findHerdr = () => '/opt/herdr/hc';
+  let statusState = 'working';
+  m.deps.execFile = (file, args) => {
+    assert.deepEqual(args, ['get', '--json', rec.herdr]);
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        address: rec.herdr,
+        pid: rec.rootPid,
+        state: 'live',
+        status: { app: 'claude-code', state: statusState },
+      }),
+      stderr: '',
+    };
+  };
+
+  await m.patrol(NEXT_WARMUP);
+  assert.equal(m.alive.has(rec.rootPid), true, 'Herdr 报告 working 时不打断');
+  assert.equal(m.spawns.length, 1);
+
+  statusState = 'done';
+  await m.patrol(NEXT_WARMUP + 1);
+  assert.equal(m.alive.has(rec.rootPid), false, 'Herdr 报告 done 时当轮关闭旧代');
+  assert.equal(m.spawns.length, 2, '同一轮启动新一代会话');
+});
+
 // ---- 任务消失 / 清空 / 损坏 ----
 
-test('deleting one task reaps only its entry; empty file reaps the bucket', async (t) => {
+test('deleting one task or emptying the file stops tracking without killing live sessions', async (t) => {
   const m = await setupMachine(t);
   writeTaskFile(m.WS, [
     makeTask({ id: '00000002', prompt: '甲' }),
@@ -983,19 +1113,48 @@ test('deleting one task reaps only its entry; empty file reaps the bucket', asyn
   m.claim(m.spawns.find((r) => r.taskId === '00000004'), 'sid-B');
   await m.patrol(T0 + 1);
 
-  // 删甲，留乙。
+  // 删甲，留乙：甲从 state 移出，但不杀存活终端。
   writeTaskFile(m.WS, [makeTask({ id: '00000004', prompt: '乙' })]);
   await m.patrol(T0 + 2);
-  assert.ok(!m.alive.has(m.byTask.get('00000002').rootPid));
+  assert.ok(m.alive.has(m.byTask.get('00000002').rootPid));
   assert.ok(m.alive.has(m.byTask.get('00000004').rootPid));
   assert.equal(m.bucket['00000002'], undefined);
   assert.ok(m.bucket['00000004']);
 
-  // 清空：乙也收。
+  // 清空：乙也从 state 移出，同样保留存活终端。
   writeTaskFile(m.WS, []);
   await m.patrol(T0 + 3);
-  assert.ok(!m.alive.has(m.byTask.get('00000004').rootPid));
+  assert.ok(m.alive.has(m.byTask.get('00000004').rootPid));
   assert.deepEqual(m.bucket, {});
+  assert.ok(m.patrolLogs.some((l) => l.includes('停止跟踪') && l.includes('任务列表已清空')));
+  assert.ok(!m.patrolLogs.some((l) => l.includes('回收')));
+});
+
+test('one-shot task disappearing after firing never kills its running session', async (t) => {
+  const m = await setupMachine(t);
+  const oneShot = makeTask({
+    id: '7695bcab',
+    recurring: false,
+    permanent: false,
+    cron: cronAt(120, nowAt(T0)),
+    createdAt: (T0 - 600) * 1000,
+    prompt: '一次性任务',
+  });
+  const recurring = makeTask({ id: '00000001', prompt: '常驻周期任务' });
+  writeTaskFile(m.WS, [oneShot, recurring]);
+  await m.patrol();
+  const oneShotRec = m.spawns.find((r) => r.taskId === '7695bcab');
+  m.claim(oneShotRec, 'sid-oneshot');
+  await m.patrol(T0 + 1);
+
+  // 上游触发一次性任务时立即把它从 scheduled_tasks.json 移除。
+  writeTaskFile(m.WS, [recurring]);
+  await m.patrol(T0 + 2);
+
+  assert.equal(m.alive.has(oneShotRec.rootPid), true, '一次性任务执行中绝不能被巡检关闭');
+  assert.equal(m.bucket['7695bcab'], undefined, '已从 state 停止跟踪');
+  assert.ok(m.patrolLogs.some((l) => l.includes('停止跟踪') && l.includes('7695bcab')));
+  assert.ok(!m.patrolLogs.some((l) => l.includes('回收') && l.includes('7695bcab')));
 });
 
 test('unreadable task file freezes every entry', async (t) => {
@@ -1130,6 +1289,50 @@ test('cmdRun: a claimed session exit is neutral rather than a startup failure', 
   assert.ok(!line.includes('排查启动过程'));
 });
 
+test('cmdRun: mid-round death of a claimed session is reported, while mid-round resume stays quiet', async (t) => {
+  // 场景一：已登记会话在平静轮（无新 spawn）轮中真实死亡，必须补报退出，不能被轮初 details 吞掉。
+  const died = await setupMachine(t, { realDiscover: true });
+  const diedLines = [];
+  died.deps.log = (msg) => diedLines.push(msg);
+  writeTaskFile(died.WS, [makeTask({ cron: '30 3 1 1 *' })]);
+  await died.patrol();
+  // 先用窗口内任务拉起并认亲，再改回远期任务构造平静轮。
+  writeTaskFile(died.WS, [makeTask()]);
+  await died.patrol();
+  const rec = died.spawns[0];
+  died.claim(rec, 'sid-mid-die');
+  await died.patrol();
+  writeTaskFile(died.WS, [makeTask({ cron: '30 3 1 1 *' })]);
+  const origRead = died.deps.readTasks;
+  died.deps.readTasks = (ws) => {
+    died.kill(rec);
+    return origRead(ws);
+  };
+  diedLines.length = 0;
+  await died.patrol();
+  assert.ok(diedLines.some((l) => l.includes('会话退出') && l.includes('00000001')),
+    diedLines.join('\n'));
+
+  // 场景二：轮中被用户 --resume 接管，重扫仍能看见同一 sessionId，不误报退出。
+  const resumed = await setupMachine(t, { realDiscover: true });
+  const resumedLines = [];
+  resumed.deps.log = (msg) => resumedLines.push(msg);
+  writeTaskFile(resumed.WS, [makeTask()]);
+  await resumed.patrol();
+  const rec2 = resumed.spawns[0];
+  resumed.claim(rec2, 'sid-mid-resume');
+  await resumed.patrol();
+  writeTaskFile(resumed.WS, [makeTask({ cron: '30 3 1 1 *' })]);
+  const origRead2 = resumed.deps.readTasks;
+  resumed.deps.readTasks = (ws) => {
+    resumed.resume(rec2);
+    return origRead2(ws);
+  };
+  resumedLines.length = 0;
+  await resumed.patrol();
+  assert.ok(!resumedLines.some((l) => l.includes('会话退出')), resumedLines.join('\n'));
+});
+
 test('cmdRun: persistent-window skip diagnostics do not repeat every round', async (t) => {
   const m = await setupMachine(t, { realDiscover: true });
   const creatorSid = 'creator-lives';
@@ -1146,7 +1349,7 @@ test('cmdRun: persistent-window skip diagnostics do not repeat every round', asy
 
 // ---- cmdRun 轮内等待认亲盖印 ----
 
-test('maintenance disappearing keeps new sessions in the same-round wait', async (t) => {
+test('task file disappearing before initial maintenance skips spawning cleanly', async (t) => {
   const m = await setupMachine(t);
   writeTaskFile(m.WS, [makeTask({ id: '00000002' })]);
   const originalLoad = m.deps.loadTaskDoc;
@@ -1156,7 +1359,8 @@ test('maintenance disappearing keeps new sessions in the same-round wait', async
     return loads === 2 ? null : originalLoad(file);
   };
   const pending = await m.patrol();
-  assert.deepEqual(pending.map((p) => p.key), ['00000002']);
+  assert.deepEqual(pending, []);
+  assert.equal(m.spawns.length, 0);
 });
 
 test('cmdRun: registration during in-round wait is claimed and stamped same round', async (t) => {
@@ -1208,12 +1412,11 @@ test('cmdRun: pending session dying during wait counts a failure and is kept', a
   // 第 2 拍死亡被认出后集合清空，不再睡满 8 拍；当轮不重拉。
   assert.equal(m.polls(), 2);
   assert.equal(m.spawns.length, 1);
-  // 真拉起过却死掉要计一次失败：条目 pid 置空、fails=1、随 TTL 保留，
+  // 真拉起过却死掉要计一次失败：条目 pid 置空、fails=1、在冷却窗口内保留，
   // 下轮重拉。若丢弃，启动即崩的环境会每轮全新计数、永不冷却。
   const ent = m.state()[m.WS]['00000002'];
   assert.equal(ent.pid, null);
   assert.equal(ent.fails, 1);
-  assert.equal(typeof ent.deadSince, 'number');
   // 启动后二十几秒内自然死亡仍报「会话退出」，不静默。
   assert.ok(lines.some((l) => l.includes('会话退出') && l.includes('00000002')));
 });
@@ -1250,6 +1453,9 @@ test('cmdRun: two tasks claimed on different polls are both stamped same round',
   assert.equal(m.polls(), 3);
   assert.equal(sidOf(m, '00000002'), 'sid-A');
   assert.equal(sidOf(m, '00000004'), 'sid-B');
+  const summary = m.patrolLogs.find((line) => line.includes('巡检结束：'));
+  assert.ok(summary.includes('活动 Claude 会话 2 个'), summary);
+  assert.ok(summary.includes('启动 2、过户 2'), summary);
 });
 
 test('cmdRun: partial claim of identical-content tasks stamps only the claimed id', async (t) => {
@@ -1382,21 +1588,56 @@ test('cmdRun skipped when the lock is held elsewhere', async (t) => {
   assert.ok(lines.some((l) => l.includes('已有一轮巡检')));
 });
 
-// ---- kept 过滤：计数 TTL ----
+// ---- kept 过滤：近期失败计数老化 ----
 
-test('dead fails counts survive within TTL and age out past it', async (t) => {
+test('recent fails counts survive within cooldown window and expire past it', async (t) => {
   const m = await setupMachine(t, { realDiscover: true });
   writeTaskFile(m.WS, [makeTask({ id: '00000002' })]);
   m.hooks.set('00000002', { failSpawn: true });
   await m.patrol();
   assert.equal(m.state()[m.WS]['00000002'].fails, 1);
-  // 远超过 TTL：陈年计数连同条目一起老化（任务改为远期，不再在窗口内）。
+  // 超过冷却窗口：失败计数自动清除（任务改为远期，不再在窗口内）。
   writeTaskFile(m.WS, [makeTask({
     id: '00000002', cron: '30 3 1 1 *',
   })]);
-  // 手工把条目推过 TTL。
   const st = m.state();
-  st[m.WS]['00000002'].deadSince = T0 - FAIL_TTL_SECONDS - 1;
+  st[m.WS]['00000002'].startedAt = Math.floor(Date.now() / 1000) - COOLDOWN_SECONDS - 1;
+  writeJson(m.deps.paths.statePath, st);
+  await m.patrol();
+  assert.equal(m.state()[m.WS]?.['00000002'], undefined);
+});
+
+test('expired dead fails do not carry over when the task re-enters the warmup window', async (t) => {
+  const m = await setupMachine(t);
+  m.bucket['00000001'] = {
+    ws: m.WS,
+    taskId: '00000001',
+    pid: null,
+    startedAt: T0 - COOLDOWN_SECONDS - 10,
+    fails: FAIL_LIMIT - 1,
+  };
+  writeTaskFile(m.WS, [makeTask({ id: '00000001' })]);
+  m.hooks.set('00000001', { failSpawn: true });
+
+  await m.patrol(T0);
+
+  assert.equal(m.bucket['00000001'].fails, 1, '过期失败计数归零，本次失败从 1 重新起算');
+  assert.equal(m.bucket['00000001'].cooldownUntil, undefined);
+});
+
+test('expired cooldown entry is dropped from persisted state when outside window', async (t) => {
+  const m = await setupMachine(t, { realDiscover: true });
+  writeTaskFile(m.WS, [makeTask({ id: '00000002' })]);
+  m.hooks.set('00000002', { failSpawn: true });
+  for (let i = 0; i < FAIL_LIMIT; i += 1) await m.patrol();
+  const cooled = m.state()[m.WS]['00000002'];
+  assert.ok(cooled.cooldownUntil > 0);
+  assert.ok(Number.isFinite(cooled.startedAt));
+
+  // 冷却到期且任务改为远期：不再滞留在 state 中。
+  writeTaskFile(m.WS, [makeTask({ id: '00000002', cron: '30 3 1 1 *' })]);
+  const st = m.state();
+  st[m.WS]['00000002'].cooldownUntil = Math.floor(Date.now() / 1000) - 1;
   writeJson(m.deps.paths.statePath, st);
   await m.patrol();
   assert.equal(m.state()[m.WS]?.['00000002'], undefined);

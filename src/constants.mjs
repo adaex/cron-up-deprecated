@@ -32,14 +32,9 @@ export const LEAD_SECONDS = 360;
 export const MAX_SCAN_DEPTH = 3;
 
 // 预热会话连续三次启动后死亡，大概率是环境坏了（缺信任、env 不对），退避
-// 而不是每轮无限重拉。
+// 而不是每轮无限重拉；单次失败计数也只保留这一段冷却窗口时长。
 export const FAIL_LIMIT = 3;
 export const COOLDOWN_SECONDS = 1800;
-// 失败计数随死条目保留的时长。提前窗口通常只覆盖一两轮巡检（每小时任务
-// 约 2 轮），计数若在窗口外的轮次被清理就永远数不满 FAIL_LIMIT——冷却只对
-// 稠密任务生效。保留 48 小时让稀疏任务跨窗口累积；老化防止陈年计数误伤
-// 已修好的环境。
-export const FAIL_TTL_SECONDS = 48 * 3600;
 // pid 合法值域。state.json 与会话登记两个外部来源的 pid 都在入口处
 // （config 的 parsePid）按它统一校验：超大整数能穿过类型转换，直到
 // process.kill 才抛，所以必须入口卡范围。
@@ -55,10 +50,6 @@ export const WARMUP_GRACE_SECONDS = 180;
 // 帽与墙钟帽双出口，高负载拖慢 setTimeout 也不会把一轮撑过间隔。
 export const WARMUP_WAIT_MS = 24_000;
 export const WARMUP_POLL_MS = 3_000;
-// 下一次预热窗口替换上一代会话前，要求界面至少静默这么久，避免打断仍在
-// 输出的任务。日志停更也可能只是等待输入，所以这不证明任务成功；上一代
-// 会保留到下次预热，而不是在这段静默时长后提前回收。
-export const SESSION_RECYCLE_IDLE_SECONDS = WARMUP_GRACE_SECONDS;
 // 巡检日志每轮两行心跳加零星事件，跑几年的机器也该有上限。launchd 每次按
 // 路径重开，轮初改名是安全的：本轮 fd 继续写改名后的 inode，下轮开新文件。
 export const PATROL_LOG_ROTATE_BYTES = 1024 * 1024;

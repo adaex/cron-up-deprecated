@@ -16,11 +16,9 @@ import {
 import {
   FAIL_LIMIT,
   COOLDOWN_SECONDS,
-  FAIL_TTL_SECONDS,
   WARMUP_GRACE_SECONDS,
   WARMUP_WAIT_MS,
   WARMUP_POLL_MS,
-  SESSION_RECYCLE_IDLE_SECONDS,
   PATROL_LOG_ROTATE_BYTES,
   HEARTBEAT_STALE_FACTOR,
   INTERVAL_SECONDS,
@@ -44,6 +42,7 @@ import {
   taskKey,
   taskOwnedBy,
   taskSig,
+  tasksNeedMinify,
   readWorkspaceConfig,
   configuredModel,
   configuredExecutor,
@@ -73,8 +72,8 @@ const EVENT_LABELS = [
   ['error', '错误'],
 ];
 
-function bump(stats, kind) {
-  if (stats) stats[kind] = (stats[kind] ?? 0) + 1;
+function bump(stats, kind, delta = 1) {
+  if (stats) stats[kind] = (stats[kind] ?? 0) + delta;
 }
 
 export function log(msg) {
@@ -283,7 +282,7 @@ function claimEntry(ent, details, ws) {
 
 // 过户日志只使用写入层实际确认的条目，调用方不按请求数量推断。
 function noteReowned(ws, result, stats) {
-  bump(stats, 'reown');
+  bump(stats, 'reown', result.reownedTasks.length);
   for (const { taskId, target } of result.reownedTasks) {
     deps.log(`已过户 ${ws} 任务 ${taskId}：sessionId=${target.sessionId}，`
       + `claudePid=${target.pid}；后续只向该会话投递`);
@@ -304,22 +303,9 @@ function enterCooldown(ent, ws, key, fails, cur, stats) {
     + `${fails} 次，暂停重试 ${COOLDOWN_SECONDS / 60} 分钟`);
 }
 
-// 改号与崩溃恢复共用同一份 state 搬移。herdrTaskId 只在终端仍使用旧标签时
-// 保留；已经与新 taskId 一致就删除冗余字段，读取方会回退到 taskId。
-function moveTaskEntry(bucket, from, to) {
-  const ent = getOwn(bucket, from);
-  if (!ent || getOwn(bucket, to)) return null;
-  const herdrTaskId = ent.herdrTaskId ?? from;
-  const moved = setOwn(bucket, to, { ...ent, taskId: to });
-  if (herdrTaskId === to) delete moved.herdrTaskId;
-  else moved.herdrTaskId = herdrTaskId;
-  delete bucket[from];
-  return moved;
-}
-
 // Codex 只做到点投递：启动与发送失败留下 pendingSlot 供下轮重试；send 成功
-// 记 deliveredSlot，之后不等待回答、不判断执行结果。新落点替换旧终端，状态仍
-// 沿用现有任务 ID 迁移与任务删除回收。
+// 记 deliveredSlot，之后不等待回答、不判断执行结果。新落点替换旧终端，任务
+// 从文件删除后只停止跟踪并清理状态，不自动关闭存活终端。
 function patrolCodexTask({
   ws, key, t, sig, ent, now, previousNow, cur, bucket, stats, note, stopEntry, model,
 }) {
@@ -432,7 +418,7 @@ export function patrolWorkspace(
   previousNow = null,
 ) {
   const pending = [];
-  const tasks = deps.readTasks(ws);
+  let tasks = deps.readTasks(ws);
   const note = (kind, msg) => {
     bump(stats, kind);
     deps.log(msg);
@@ -463,30 +449,88 @@ export function patrolWorkspace(
     return true;
   };
 
-  // 只给活终端同步标签；死条目随后会被清理或由新会话替换，无需访问 Herdr。
-  const syncTaskLabel = (ent) => {
-    if ((ent.herdrTaskId ?? ent.taskId) === ent.taskId) return;
-    const detail = deps.syncHerdrTaskId(ent);
-    if (detail) {
-      note('warn', `Herdr 任务标签同步失败 ${ws} 任务 ${ent.taskId}：${detail}；`
-        + '仍按最后确认的旧标签管理会话，后续巡检会重试');
+  // 任务从任务文件消失（一次性任务触发后由上游移除，或任务被手动删除／清空）
+  // 时，一律不自动关闭仍存活的终端，只停止跟踪并从 state 清除条目；只有仍在
+  // 文件里的周期任务才会在下一次开始前换代关闭上一代。
+  const releaseMissing = (currentKeys, reason) => {
+    for (const [key, ent] of Object.entries({ ...bucket })) {
+      if (currentKeys.has(key)) continue;
+      if (deps.trackedAlive(ent)) {
+        deps.log(`停止跟踪 ${ws} 任务 ${key} pid=${ent.pid}：${reason}，`
+          + '保留会话运行，不再自动关闭');
+      }
+      delete bucket[key];
     }
   };
 
   if (tasks.length === 0) {
-    // 文件完好但任务清空：一次性任务触发后被删、周期任务过期、或用户手
-    // 删。我们为这些任务拉起的会话没理由继续留着；detached（用户 resume
-    // 接管）的 stop 是 no-op，条目照删——sid 没了任务也没了，无需再管。
-    for (const [key, ent] of Object.entries(bucket)) {
-      if (deps.trackedAlive(ent)) {
-        const stopped = stopEntry(ent, key, 'recycle',
-          `回收 ${ws} 任务 ${key} pid=${ent.pid}：任务已全部清空，结束`
-          + `${ent.executor === 'codex' ? 'Codex 会话' : '预热会话'}`);
-        if (!stopped) continue;
-      }
-      delete bucket[key];
-    }
+    releaseMissing(new Set(), '任务列表已清空');
     return [];
+  }
+
+  // 第一步：先维护任务文件（显式周期任务补 permanent、大 id 改小号）。
+  // 先改号再进入下面的决策和启动，新周期任务一出生就使用最终小号，不再
+  // 需要事后搬移 state、pending 或重贴 Herdr 标签。已脱管但仍存活的旧
+  // 终端保留着 cron-up=<id> 标签，只在本轮确实需要改小时查一次 Herdr
+  // 排除这些 id，避免新任务撞号误认领。
+  const reservedIds = new Set(Object.keys(bucket));
+  let canMinify = false;
+  if (tasksNeedMinify(tasks)) {
+    try {
+      for (const terminal of deps.listHerdrTerminals()) {
+        if (terminal.kind === 'task' && terminal.cwd === ws && deps.alive(terminal.pid)) {
+          reservedIds.add(terminal.taskId);
+        }
+      }
+      canMinify = true;
+    } catch (e) {
+      note('warn', `改号前检查 Herdr 终端失败 ${ws}：${e?.message ?? e}；`
+        + '本轮跳过周期任务 id 改小，避免与已运行终端撞号');
+    }
+  }
+  const beforeGroups = groupTasksByKey(tasks);
+  let maintained;
+  try {
+    maintained = maintainWorkspace(taskfile, {
+      minify: canMinify,
+      reservedIds: [...reservedIds],
+    });
+  } catch (e) {
+    if (e instanceof TaskFileChanged) {
+      note('warn', `维护暂缓 ${ws}：任务文件刚被其他写者改动，`
+        + '本轮不覆盖，稍后重试');
+      return [];
+    }
+    throw e;
+  }
+  if (maintained === null) return [];
+  if (maintained.renewed) {
+    deps.log(`已续期 ${ws}：${maintained.renewed} 个周期任务标记为 permanent，`
+      + '不再受 7 天过期限制');
+  }
+  if (maintained.minified) {
+    deps.log(`已改小 id ${ws}：${maintained.minified} 个周期任务改用文件内空出的`
+      + '小号，消除按 id 计算的投递延迟');
+    for (const { from, to } of maintained.idChanges) {
+      const original = beforeGroups.get(from)?.[0];
+      deps.log(`任务改号 ${ws}：${from} → ${to}（${taskSummary(original)}）；`
+        + '后续列表、日志与状态使用新 id');
+      // 上轮因 Herdr 查询失败等原因跳过改号而残留的非活跃状态（Codex
+      // 投递去重／待投标记、冷却或近期失败计数）随新 id 搬移，避免丢状态
+      // 或重复投递；存活终端因 Herdr 标签仍为旧 id，交由 releaseMissing 脱管。
+      const prev = getOwn(bucket, from);
+      if (prev && !getOwn(bucket, to) && !deps.trackedAlive(prev)) {
+        setOwn(bucket, to, { ...prev, taskId: to });
+        delete bucket[from];
+      }
+    }
+  }
+  if (maintained.renewed || maintained.minified) {
+    tasks = deps.readTasks(ws);
+    if (tasks === null || tasks.length === 0) {
+      if (tasks !== null) releaseMissing(new Set(), '任务列表已清空');
+      return [];
+    }
   }
 
   const workspaceConfig = readWorkspaceConfig(ws);
@@ -497,31 +541,12 @@ export function patrolWorkspace(
   }
 
   // 与任务文件层共用一份按键分组视图。重复键对应多条任务时，state 与
-  // 会话都无法唯一对应到条目：跳过这些组并告警，maintainWorkspace 也只
-  // 处理单元素组。组的键集合同时就是后面的 currentKeys。
+  // 会话都无法唯一对应到条目：跳过这些组并告警。
   const taskGroups = groupTasksByKey(tasks);
   const missingId = tasks.filter((t) => taskKey(t) === null).length;
   if (missingId > 0) {
     note('warn', `任务缺少有效 id ${ws}：${missingId} 条记录无法唯一对应会话，`
       + '本轮跳过这些条目的维护、预热与盖印；请通过 CronCreate 重建');
-  }
-
-  // id 已在上一轮写盘、state 却未及落盘时，用稳定内容签名认回唯一任务。
-  // herdrTaskId 保留终端最后确认的旧标签，后面的标签同步与停止前核验才能
-  // 覆盖「文件新 id、state 旧 id」的崩溃窗口。候选不唯一时不动，宁可告警。
-  const sigToKeys = new Map();
-  for (const [key, group] of taskGroups) {
-    if (group.length !== 1) continue;
-    const sig = taskSig(group[0]);
-    const keys = sigToKeys.get(sig) ?? [];
-    keys.push(key);
-    sigToKeys.set(sig, keys);
-  }
-  for (const [key, ent] of Object.entries({ ...bucket })) {
-    if (taskGroups.has(key) || !ent.sig) continue;
-    const candidates = sigToKeys.get(ent.sig) ?? [];
-    if (candidates.length !== 1) continue;
-    moveTaskEntry(bucket, key, candidates[0]);
   }
   for (const [key, group] of taskGroups) {
     if (group.length < 2) continue;
@@ -529,28 +554,24 @@ export function patrolWorkspace(
       + '无法区分各自会话，本轮跳过这些条目的预热与盖印');
   }
 
-  // 第一步：认亲。认到 = 最强健康证据，当场回填身份、清零失败计数。本
-  // 轮新 spawn 的不在快照里，认亲由 cmdRun 的轮内等待补做；其余条目认
-  // 不到下轮再认，不阻断任何决策。
+  // 第二步：已有 Claude 活会话认亲。认到即回填身份、清零失败计数。本轮
+  // 新 spawn 的会话不在轮初快照里，由 cmdRun 的轮内等待补做。
   for (const ent of Object.values(bucket)) {
-    if (executor !== 'codex' && deps.trackedAlive(ent)) {
+    if (executor !== 'codex' && ent.executor !== 'codex' && deps.trackedAlive(ent)) {
       claimEntry(ent, details, ws);
-      syncTaskLabel(ent);
     }
   }
 
-  // 第二步：逐任务决策。stamps 收本轮要盖的归属印（taskKey → 预热身份），
-  // 第三步合并进同一次原子写。内容相同但 id 不同的任务各有自己的键；重复
-  // 键组直接跳过，不在循环内另建一套重复键索引。
+  // 第三步：逐任务决策。stamps 收跨轮老条目需要补盖的归属印，循环后合
+  // 并写入。内容相同但 id 不同的任务各有自己的键；重复键组直接跳过。
   const stamps = new Map();
   for (const [key, group] of taskGroups) {
     if (group.length !== 1) continue;
     const t = group[0];
     const sig = taskSig(t);
     let ent = getOwn(bucket, key) ?? null;
-    // 同一个 ID 被改成新任务时，旧投递标记不能阻止新 prompt；旧终端仍留到
-    // 下一个投递落点再按代次回收。即使当前临时切到 Claude，也要作废旧
-    // Codex 标记，否则这里更新 sig 后，切回 Codex 就认不出任务已经改过。
+    // 同一个 ID 被改成新任务时，旧投递标记不能阻止新 prompt；即使当前临时
+    // 切到 Claude 也要作废旧 Codex 标记，否则切回 Codex 认不出任务已修改。
     if (ent?.executor === 'codex' && ent.sig && ent.sig !== sig) {
       delete ent.pendingSlot;
       delete ent.deliveredSlot;
@@ -572,9 +593,10 @@ export function patrolWorkspace(
     const enteredWindow = wanted && (previousNow === null
       || !taskWanted(t, previousNow, leadMs));
     // 从 Codex 改回默认执行器时，只回收 cron-up 自己跟踪的旧终端并恢复原有
-    // 预热分支；不迁移、停用或重建任何 Claude 任务。
+    // 预热分支；不迁移、停用或重建任何 Claude 任务。工作区配置损坏时不可
+    // 误判成切回 Claude，保留原 Codex 终端与投递记录。
     if (ent?.executor === 'codex') {
-      if (!wanted) continue;
+      if (workspaceConfig.error || !wanted) continue;
       if (deps.trackedAlive(ent)) {
         const stopped = stopEntry(ent, key, 'recycle',
           `回收 ${ws} 任务 ${key} pid=${ent.pid}：工作区已改回 Claude，`
@@ -585,47 +607,35 @@ export function patrolWorkspace(
       ent = null;
     }
 
-    const ownerIsOurs = entryClaimed(ent)
+    const ownerIsOurs = deps.trackedAlive(ent)
+      && entryClaimed(ent)
       && typeof t.createdBySessionId === 'string'
       && t.createdBySessionId === ent.sessionId;
 
-    // (a) 任务的创建者会话还开着：最高优先级，任务铁定投进它，我们不预
-    // 热、不盖印。ownerIsOurs 除外（归属本就是我们这代预热，sid 在活集
-    // 合里是理所当然）。若此前已为它拉过预热，结束多余的那条：未认亲超
-    // 宽限是卡垃圾，已认亲则是归属被外部改回活创建者，两者都不计失败。
+    // (a) 任务的创建者会话（含用户在终端 --resume 接管的会话）还开着：
+    // 任务会投进它，我们不预热、不盖印。ownerIsOurs 除外（归属本就是我
+    // 们仍存活的这代预热）。若此前另有预热会话，关掉多余的那条；旧死条
+    // 目直接清除，避免之后用户关闭会话时被错算成启动失败。
     if (!ownerIsOurs && deps.creatorSessionAlive(t, liveSids)) {
       if (enteredWindow) {
         deps.log(`不预热 ${ws} 任务 ${key}：原创建者会话仍在线`
           + `（sessionId=${t.createdBySessionId}），沿用该会话，不另拉预热`);
       }
-      if (ent && deps.trackedAlive(ent)
-          && cur - (ent.startedAt ?? cur) > WARMUP_GRACE_SECONDS
-          && !entryClaimed(ent)) {
-        const stopped = stopEntry(ent, key, 'stuck',
-          `卡死 ${ws} 任务 ${key} pid=${ent.pid}：`
-          + '进程已存活仍未登记会话，已终止；任务的创建者会话仍在场可承接，'
-          + '不另拉预热');
-        if (stopped) delete bucket[key];
-      } else if (ent && deps.trackedAlive(ent) && entryClaimed(ent)) {
-        const stopped = stopEntry(ent, key, 'recycle',
-          `回收 ${ws} 任务 ${key} pid=${ent.pid}：`
-          + '任务创建者会话已在场，结束多余的预热会话');
-        if (stopped) delete bucket[key];
-      }
-      continue;
-    }
-
-    // (b) 用户在终端 --resume 接管：state 根进程已死，但同一 sessionId 的
-    // 裸 claude 还活着。冻结条目：不重拉（双开）、不计数、不碰用户进
-    // 程；sid 消失后再按死主任务正常重拉。
-    if (ent && !deps.trackedAlive(ent)
-        && typeof ent.sessionId === 'string'
-        && liveSids.has(ent.sessionId)) {
-      if (!ent.notified) {
-        ent.notified = true;
-        deps.log(`接管脱离 ${ws} 任务 ${key}：预热会话已在终端被 --resume `
-          + '打开（sessionId 仍存活），停止管理它，不再另拉预热；该会话关闭'
-          + '后巡检会重新拉起');
+      if (ent && deps.trackedAlive(ent)) {
+        if (entryClaimed(ent)) {
+          const stopped = stopEntry(ent, key, 'recycle',
+            `回收 ${ws} 任务 ${key} pid=${ent.pid}：`
+            + '任务创建者会话已在场，结束多余的预热会话');
+          if (stopped) delete bucket[key];
+        } else if (cur - (ent.startedAt ?? cur) > WARMUP_GRACE_SECONDS) {
+          const stopped = stopEntry(ent, key, 'stuck',
+            `卡死 ${ws} 任务 ${key} pid=${ent.pid}：`
+            + '进程已存活仍未登记会话，已终止；任务的创建者会话仍在场可承接，'
+            + '不另拉预热');
+          if (stopped) delete bucket[key];
+        }
+      } else if (ent) {
+        delete bucket[key];
       }
       continue;
     }
@@ -635,19 +645,20 @@ export function patrolWorkspace(
       && typeof t.lastFiredAt === 'number'
       && t.lastFiredAt > (ent.startedAt ?? 0) * 1000);
 
-    // (c) 代次替换：上一代触发后保留会话，直到下一代预热窗口才回收；
-    // 界面静默只是避免打断活跃输出的安全条件，不是执行后的回收倒计时。
-    // 下次预热不晚于本代投递时，高频相邻执行没有独立间隙，继续复用。
+    // (b) 周期任务代次替换：上一代触发后一直保留，等到下一次预热窗口再关
+    // 旧开新。Herdr 确认上一代已不在 working 即当轮换代；仍在执行时不打
+    // 断。下次预热不晚于本代投递时（高频任务没有换代间隙），继续复用。
     // 停旧后不能 continue 等下一轮，必须在同一轮走到下面的 spawn。
     const nextWarmupMs = firedThisGeneration
       ? nextWarmupAfterMs(t, t.lastFiredAt, leadMs) : Infinity;
-    if (firedThisGeneration && deps.trackedAlive(ent) && entryClaimed(ent)
+    if (firedThisGeneration && !workspaceConfig.error
+        && deps.trackedAlive(ent) && entryClaimed(ent)
         && nextWarmupMs > t.lastFiredAt
         && now.getTime() >= nextWarmupMs
-        && deps.sessionIdleSeconds(ent, cur) > SESSION_RECYCLE_IDLE_SECONDS) {
+        && deps.sessionCanRecycle(ent)) {
       const stopped = stopEntry(ent, key, 'recycle',
         `回收 ${ws} 任务 ${key} pid=${ent.pid}：已进入下一次预热窗口，`
-        + '上一代已触发且界面静默，结束旧会话并换代');
+        + '上一代已结束，关闭旧会话并换代');
       if (!stopped) continue;
       delete bucket[key];
       ent = null;
@@ -656,7 +667,7 @@ export function patrolWorkspace(
     // 此后只服务「死主 + 在预热窗口内」的任务。
     if (!wanted) continue;
 
-    // (d) 卡死退休：根进程活着、超登记宽限仍未认亲——停在信任/授权提
+    // (c) 卡死退休：根进程活着、超登记宽限仍未认亲——停在信任/授权提
     // 问界面的垃圾进程。杀掉后继续走失败计数/冷却/重拉。
     if (ent && deps.trackedAlive(ent) && !entryClaimed(ent)
         && cur - (ent.startedAt ?? cur) > WARMUP_GRACE_SECONDS) {
@@ -667,25 +678,9 @@ export function patrolWorkspace(
       if (!stopped) continue;
     }
 
-    // (e) resume 接管结束：sid 已从登记消失。整代身份作废（根进程已
-    // 死、认亲信息失效），fails 清零（用户使用期间的退出不算我们的启动
-    // 失败），作为全新一条落入下面的重拉。
-    if (ent && !deps.trackedAlive(ent)
-        && typeof ent.sessionId === 'string'
-        && !liveSids.has(ent.sessionId)) {
-      ent.pid = null;
-      delete ent.procStart;
-      delete ent.claudePid;
-      delete ent.sessionId;
-      delete ent.claudeProcStart;
-      delete ent.notified;
-      ent.fails = 0;
-    }
-
-    // 盖印（跨轮老条目）：已认亲且任务归属还没盖到本代预热（活创建者
-    // 已在 (a) 排除）。当轮新 spawn 的会话在第三步之后的轮内等待里认
-    // 亲，由 cmdRun 的 stampClaimed 补盖，不走这里。
-    if (entryClaimed(ent)) {
+    // 盖印（跨轮老条目）：只给仍存活且已认亲的会话补盖归属印。当轮新
+    // spawn 的会话由 cmdRun 的 stampClaimed 补盖，不走这里。
+    if (deps.trackedAlive(ent) && entryClaimed(ent)) {
       const target = reownTarget(ent);
       if (!taskOwnedBy(t, target)) stamps.set(key, target);
     }
@@ -718,14 +713,15 @@ export function patrolWorkspace(
       continue;
     }
 
-    // 失败计数：冷却刚结束给一次干净缓刑；只有真拉起过（pid 非空）的条
-    // 目死亡才算一次新失败，当场没拉起的尝试已在写入时计过。
-    let fails;
-    if (ent?.cooldownUntil) {
-      fails = 0;
-    } else {
-      fails = (ent?.fails ?? 0) + (ent?.pid ? 1 : 0);
-    }
+    // 只有「未完成登记就挂掉的启动尝试」才累计启动失败；已经登记过的
+    // 正常会话退出、冷却结束后的重试，或已超出冷却保留窗口的陈旧失败，
+    // 都从 0 失败重新开始。
+    const staleDeadFails = !ent?.pid
+      && (!Number.isFinite(ent?.startedAt)
+        || cur - ent.startedAt >= COOLDOWN_SECONDS);
+    const fails = (ent?.cooldownUntil || entryClaimed(ent) || staleDeadFails)
+      ? 0
+      : (ent?.fails ?? 0) + (ent?.pid ? 1 : 0);
 
     if (fails >= FAIL_LIMIT) {
       const next = setOwn(bucket, key, {
@@ -750,7 +746,7 @@ export function patrolWorkspace(
       const newFails = fails + 1;
       if (newFails >= FAIL_LIMIT) {
         const next = setOwn(bucket, key, {
-          ws, taskId: key, sig, pid: null, fails: newFails,
+          ws, taskId: key, sig, pid: null, startedAt: cur, fails: newFails,
         });
         enterCooldown(next, ws, key, newFails, cur, stats);
         continue;
@@ -788,70 +784,26 @@ export function patrolWorkspace(
     pending.push({ ws, key, pid: spawned.pid });
   }
 
-  // 第三步：任务文件维护（续期 + 周期任务 id 改小 + 盖印）合并为一次带
-  // mtime 乐观检测的原子写。撞车（Claude Code 刚写了 lastFiredAt/删了任务）
-  // 放弃本轮老条目维护，但已 spawn 的会话仍返回给 cmdRun 等待认亲，盖印收尾
-  // 会再写一次。
-  let result;
-  try {
-    result = maintainWorkspace(taskfile, {
-      reown: stamps,
-      reservedIds: Object.keys(bucket),
-    });
-  } catch (e) {
-    if (e instanceof TaskFileChanged) {
-      note('warn', `维护暂缓 ${ws}：任务文件刚被其他写者改动，`
-        + '本轮不覆盖，稍后重试');
-      return pending;
-    }
-    throw e;
-  }
-  // 与 readTasks 不一致的极端竞态：维护保守不动，但本轮新 spawn 仍要进入
-  // 等待认亲与补盖流程；丢掉 pending 会把同轮收尾无故推迟到下一轮。
-  if (result === null) return pending;
-  if (result.renewed) {
-    deps.log(`已续期 ${ws}：${result.renewed} 个周期任务标记为 permanent，`
-      + '不再受 7 天过期限制');
-  }
-  if (result.minified) {
-    deps.log(`已改小 id ${ws}：${result.minified} 个周期任务改用文件内空出的`
-      + '小号，消除按 id 计算的投递延迟');
-    for (const { from, to } of result.idChanges) {
-      const original = taskGroups.get(from)?.[0];
-      deps.log(`任务改号 ${ws}：${from} → ${to}（${taskSummary(original)}）；`
-        + '后续列表、日志与状态使用新 id');
+  // 第四步：跨轮老条目有待盖印时合并写入；撞乐观锁跳过，下轮再补。
+  if (stamps.size > 0) {
+    try {
+      const stamped = maintainWorkspace(taskfile, {
+        reown: stamps,
+        minify: false,
+      });
+      if (stamped?.reowned) noteReowned(ws, stamped, stats);
+    } catch (e) {
+      if (e instanceof TaskFileChanged) {
+        note('warn', `维护暂缓 ${ws}：任务文件刚被其他写者改动，`
+          + '本轮不覆盖，稍后重试');
+        return pending;
+      }
+      throw e;
     }
   }
 
-  // 改号成功后同步迁移 state 和 pending；pending 不改会让轮内等待按旧键找
-  // 不到条目。Herdr 标签也尽快同步，失败时 herdrTaskId 仍保留旧标签供安全
-  // 停止，后续轮次重试。sig 不随 id 变化，可认回此落盘窗口中的旧 state。
-  const renamed = new Map(result.idChanges.map((c) => [c.from, c.to]));
-  for (const { from, to } of result.idChanges) {
-    const moved = moveTaskEntry(bucket, from, to);
-    if (!moved) continue;
-    for (const p of pending) {
-      if (p.key === from && p.pid === moved.pid) p.key = to;
-    }
-    if (deps.trackedAlive(moved)) syncTaskLabel(moved);
-  }
-  if (result.reowned) noteReowned(ws, result, stats);
-
-  // 第四步：任务消失的条目回收。currentKeys 必须应用同一组 id 映射，否则
-  // 刚改号的任务会被误删。冷却中的条目也删——任务没了，冷却没有意义；停止
-  // 失败则保留可跟踪条目，下轮继续尝试，绝不错删后遗留活会话。
-  const currentKeys = new Set();
-  for (const key of taskGroups.keys()) currentKeys.add(renamed.get(key) ?? key);
-  for (const [key, ent] of Object.entries({ ...bucket })) {
-    if (currentKeys.has(key)) continue;
-    if (deps.trackedAlive(ent)) {
-      const stopped = stopEntry(ent, key, 'recycle',
-        `回收 ${ws} 任务 ${key} pid=${ent.pid}：对应任务已删除，结束`
-        + `${ent.executor === 'codex' ? 'Codex 会话' : '预热会话'}`);
-      if (!stopped) continue;
-    }
-    delete bucket[key];
-  }
+  // 第五步：任务从文件消失后停止跟踪，但不自动关闭存活终端。
+  releaseMissing(new Set(taskGroups.keys()), '对应任务已不在任务文件中');
   return pending;
 }
 
@@ -877,7 +829,7 @@ async function awaitWarmups(pending, state, cur, stats) {
       if (!ent || ent.pid !== p.pid) continue;
       if (!deps.trackedAlive(ent)) {
         // 启动即崩的典型窗口：真拉起过却死掉，计一次失败并置空 pid，条
-        // 目靠 fails 走 48 小时 TTL 保留、下轮重拉；满三次当轮进冷却。
+        // 目在冷却窗口内保留、下轮重拉；满三次当轮进冷却。
         // 只打日志丢弃会让 fails 永远从零起，坏掉的环境每轮重拉却永不
         // 冷却。
         ent.fails = (ent.fails ?? 0) + 1;
@@ -925,7 +877,7 @@ function stampClaimed(claimedByWs, taskfiles, stats) {
     try {
       const result = maintainWorkspace(taskfiles.get(ws), {
         reown: stamps,
-        // 首轮维护已同步改号后的全部身份；这里若再次改号将无人迁移。
+        // 首轮维护已完成改号，补盖阶段只写归属、不再改号。
         minify: false,
       });
       if (result?.reowned) noteReowned(ws, result, stats);
@@ -1033,23 +985,21 @@ export async function cmdRun(args) {
       deps.log(`告警：${registryAlert}`);
     }
 
-    // 轮初把上轮末仍相信活着的条目分成三组：活、resume 脱离（Herdr 根进程
-    // 已死但 sid 还在，不报退出）、真死（立即报）。带 deadSince 的旧报条
-    // 目跳过。不能只收此刻 kill -0 成功的——两轮之间崩溃正是最典型的被
-    // 动死亡。
+    // 轮初记录上轮末仍存活的条目：活的留到轮末复核；已死但同 sid 仍在
+    // 终端（--resume 接管）的不误报退出；其余立即报退出。
     const prevDead = [];
     const prevAlive = [];
     const sidInDetails = (ws, sid) =>
       (details.get(ws) ?? []).some((d) => d.sessionId === sid);
     for (const [ws, bucket] of Object.entries(state)) {
       for (const [taskId, ent] of Object.entries(bucket)) {
-        if (!ent.pid || ent.deadSince) continue;
+        if (!ent.pid) continue;
         const copy = { ...ent };
         if (deps.trackedAlive(copy)) {
           prevAlive.push([ws, taskId, copy]);
         } else if (typeof ent.sessionId === 'string'
           && sidInDetails(ws, ent.sessionId)) {
-          // detached：静默。
+          // 用户在终端 --resume 接管：不误报退出。
         } else {
           prevDead.push([ws, taskId, copy]);
         }
@@ -1131,44 +1081,59 @@ export async function cmdRun(args) {
       }
     }
 
-    // 轮中死亡复核：轮初活、轮末没气、又不是本轮主动 stop 的。轮中刚被
-    // --resume 接管（sid 换 pid 存活）的不报。
+    // 轮中死亡复核：轮初活、轮末没气、又不是本轮主动 stop 的。轮初 details
+    // 里原本就包含这些已登记会话，必须重扫最新登记才能区分「真的死了」与
+    // 「轮中被用户 --resume 接管」，且仅在确实有已登记条目轮中死亡时才扫。
+    let freshDetails = null;
     for (const [ws, taskId, old] of prevAlive) {
       if (stoppedPids.has(old.pid)) continue;
       if (deps.trackedAlive(old)) continue;
-      if (typeof old.sessionId === 'string'
-          && deps.sessionAliveNow(old.sessionId, ws)) continue;
+      if (typeof old.sessionId === 'string') {
+        if (freshDetails === null) {
+          [, freshDetails] = await deps.scanSessions({ ancestors: false });
+        }
+        if ((freshDetails.get(ws) ?? []).some((d) => d.sessionId === old.sessionId)) {
+          continue;
+        }
+      }
       bump(stats, 'exit');
       deps.log(exitLine(ws, taskId, old));
     }
 
-    // kept 过滤（嵌套）：活会话、resume 脱离（sid 仍在登记）、冷却中、
-    // 带失败计数的死条目（计数跨任务窗口累积，48 小时 TTL 老化）保留；
-    // 其余丢掉。首次发现死亡打 deadSince。
+    // kept 过滤：保留活会话、冷却中、Codex 投递标记，以及冷却窗口内刚失败
+    // 过的计数；其余条目直接清除，不在 state 里留陈年死条目。已死亡条目在
+    // 落盘前清掉 pid/procStart，防止下一轮轮初 prevDead 反复重报「会话退出」。
     const kept = {};
     for (const [ws, bucket] of Object.entries(state)) {
       const out = {};
       for (const [taskId, ent] of Object.entries(bucket)) {
-        if (deps.trackedAlive(ent)
-            || (typeof ent.sessionId === 'string'
-              && sidInDetails(ws, ent.sessionId))
-            || isCooling(ent, cur)) {
+        if (deps.trackedAlive(ent)) {
+          setOwn(out, taskId, ent);
+          continue;
+        }
+        const hadPid = ent.pid !== null && ent.pid !== undefined;
+        if (hadPid && ent.executor !== 'codex'
+            && !ent.cooldownUntil && !entryClaimed(ent)) {
+          ent.fails = (ent.fails ?? 0) + 1;
+        }
+        ent.pid = null;
+        delete ent.procStart;
+        if (isCooling(ent, cur)) {
           setOwn(out, taskId, ent);
           continue;
         }
         // Codex 的投递标记必须在终端退出后继续保留，否则下一轮会把同一落点
-        // 当成新任务重复 send。任务仍在文件里时保留；删除任务走前面的回收。
+        // 当成新任务重复 send。任务仍在文件里时保留；删除任务走前面的脱管。
         if (ent.executor === 'codex'
             && (Number.isSafeInteger(ent.pendingSlot)
               || Number.isSafeInteger(ent.deliveredSlot))) {
           setOwn(out, taskId, ent);
           continue;
         }
-        if ((ent.fails ?? 0) > 0) {
-          ent.deadSince ??= cur;
-          if (cur - ent.deadSince < FAIL_TTL_SECONDS) {
-            setOwn(out, taskId, ent);
-          }
+        if (!ent.cooldownUntil && (ent.fails ?? 0) > 0
+            && Number.isFinite(ent.startedAt)
+            && cur - ent.startedAt < COOLDOWN_SECONDS) {
+          setOwn(out, taskId, ent);
         }
       }
       if (Object.keys(out).length > 0) setOwn(kept, ws, out);
@@ -1183,7 +1148,9 @@ export async function cmdRun(args) {
     const durationMs = Date.now() - startedAtMs;
     const durationZh = durationMs < 1000
       ? `${durationMs} 毫秒` : `${(durationMs / 1000).toFixed(1)} 秒`;
-    deps.log(`巡检结束：发现 ${found} 个工作区，活动 Claude 会话 ${details.size} `
+    const liveSessionCount = [...details.values()]
+      .reduce((sum, list) => sum + list.length, 0);
+    deps.log(`巡检结束：发现 ${found} 个工作区，活动 Claude 会话 ${liveSessionCount} `
       + `个；本轮${actions || '无动作'}，耗时 ${durationZh}`);
     saveHeartbeat({ ranAt: cur });
     return true;

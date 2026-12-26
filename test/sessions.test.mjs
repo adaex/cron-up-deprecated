@@ -12,8 +12,7 @@ import {
   herdrSessionArgv,
   agentLaunchCommand,
   herdrAnchorArgv,
-  syncHerdrTaskId,
-  sessionIdleSeconds,
+  sessionCanRecycle,
   getHerdrTerminal,
   listHerdrTerminals,
   findHerdrOrphan,
@@ -43,52 +42,6 @@ test('findHerdr searches PATH and the documented per-user install location', (t)
   fs.chmodSync(defaultHc, 0o644);
   assert.equal(findHerdr({ PATH: path.join(tmp, 'missing') }), null);
   assert.equal(findHerdr({ PATH: '' }), null, '空 PATH 不读取当前目录');
-});
-
-test('syncHerdrTaskId moves a verified terminal label and accepts an already moved label', (t) => {
-  const deps = mockDeps(t);
-  let current = '554e2879';
-  const commands = [];
-  deps.execFile = (file, args) => {
-    commands.push(args);
-    if (args[0] === 'get') {
-      return { status: 0, stdout: JSON.stringify({
-        pid: 4242, cwd: '/ws', labels: { 'cron-up': current },
-      }) };
-    }
-    assert.deepEqual(args, ['label', 't7', 'cron-up=00000001']);
-    current = '00000001';
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  const ent = {
-    pid: 4242, ws: '/ws', herdr: 't7',
-    taskId: '00000001', herdrTaskId: '554e2879',
-  };
-  assert.equal(syncHerdrTaskId(ent), null);
-  assert.equal('herdrTaskId' in ent, false);
-  assert.deepEqual(commands.map((args) => args[0]), ['get', 'label']);
-
-  // 模拟标签已更新但 state 尚未落盘：旧记录仍能认回新标签，不重复写。
-  ent.herdrTaskId = '554e2879';
-  assert.equal(syncHerdrTaskId(ent), null);
-  assert.equal('herdrTaskId' in ent, false);
-  assert.deepEqual(commands.map((args) => args[0]), ['get', 'label', 'get']);
-});
-
-test('syncHerdrTaskId refuses to relabel a terminal owned by another task', (t) => {
-  const deps = mockDeps(t);
-  deps.execFile = (file, args) => {
-    assert.equal(args[0], 'get');
-    return { status: 0, stdout: JSON.stringify({
-      pid: 4242, cwd: '/ws', labels: { 'cron-up': 'another-task' },
-    }) };
-  };
-  const ent = {
-    pid: 4242, ws: '/ws', herdr: 't7',
-    taskId: '00000001', herdrTaskId: '554e2879',
-  };
-  assert.match(syncHerdrTaskId(ent), /不一致/);
-  assert.equal(ent.herdrTaskId, '554e2879');
 });
 
 test('Herdr argv starts the same plain zsh for either executor', () => {
@@ -313,7 +266,7 @@ for (const [name, get, procStart] of [
   });
 }
 
-test('stop kills a Herdr terminal using the last confirmed task label', (t) => {
+test('stop kills a verified Herdr terminal by task label', (t) => {
   const deps = mockDeps(t);
   deps.alive = () => true;
   deps.procStartedAt = () => 'start';
@@ -322,7 +275,7 @@ test('stop kills a Herdr terminal using the last confirmed task label', (t) => {
     commands.push(args);
     if (args[0] === 'get') {
       return { status: 0, stdout: JSON.stringify({
-        pid: 4242, cwd: '/ws', labels: { 'cron-up': '554e2879' },
+        pid: 4242, cwd: '/ws', labels: { 'cron-up': '00000001' },
       }) };
     }
     assert.deepEqual(args, ['kill', '--json', 't7']);
@@ -330,7 +283,7 @@ test('stop kills a Herdr terminal using the last confirmed task label', (t) => {
   };
   const ent = {
     pid: 4242, procStart: 'start', herdr: 't7', ws: '/ws',
-    taskId: '00000001', herdrTaskId: '554e2879',
+    taskId: '00000001',
   };
   assert.equal(stopSession(ent), true);
   assert.deepEqual(commands.map((args) => args[0]), ['get', 'kill']);
@@ -406,34 +359,36 @@ test('stop ignores dead entries and refuses active entries without Herdr identit
   }
 });
 
-test('activity is read lazily and tracks screen changes, working and failures', (t) => {
+test('sessionCanRecycle checks Herdr working status directly without screen hashing', (t) => {
   const deps = mockDeps(t);
-  let working = false;
-  let screen = 'first';
-  let readFails = false;
+  let reply = { pid: 4242, status: { app: 'claude-code', state: 'done' } };
+  let getFails = false;
   deps.execFile = (file, args) => {
-    if (args[0] === 'get') {
-      return { status: 0, stdout: JSON.stringify({
-        pid: 4242, status: { state: working ? 'working' : 'idle' },
-      }) };
-    }
-    assert.deepEqual(args, ['read', 't7']);
-    return readFails
+    assert.deepEqual(args, ['get', '--json', 't7']);
+    return getFails
       ? { status: 1, stdout: '', stderr: 'unavailable' }
-      : { status: 0, stdout: screen, stderr: '' };
+      : { status: 0, stdout: JSON.stringify(reply), stderr: '' };
   };
-  const ent = { pid: 4242, herdr: 't7', startedAt: 50 };
-  assert.equal(sessionIdleSeconds(ent, 100), 0, '首次只建立摘要基线');
-  assert.equal(sessionIdleSeconds(ent, 150), 50);
-  screen = 'second';
-  assert.equal(sessionIdleSeconds(ent, 170), 0);
-  working = true;
-  assert.equal(sessionIdleSeconds(ent, 200), 0);
-  working = false;
-  readFails = true;
-  assert.equal(sessionIdleSeconds(ent, 230), 0);
-  assert.equal(sessionIdleSeconds({ pid: 4242 }, 230), 0,
-    '缺少终端地址时没有静默证据，保守视为活跃');
+  const ent = { pid: 4242, herdr: 't7' };
+  for (const status of [
+    { app: 'claude-code', state: 'done' },
+    { app: 'claude-code', state: 'idle' },
+    { app: 'claude-code', state: 'blocked', kind: 'permission' },
+    { app: 'claude-code', state: 'error' },
+    null,
+  ]) {
+    reply = { pid: 4242, status };
+    assert.equal(sessionCanRecycle(ent), true, `非 working 状态（${status?.state ?? 'null'}）当轮即可换代`);
+  }
+  reply = { pid: 4242, status: { app: 'claude-code', state: 'working' } };
+  assert.equal(sessionCanRecycle(ent), false, 'working 状态不打断');
+  reply = { pid: 4242, status: 'working' };
+  assert.equal(sessionCanRecycle(ent), false, '兼容字符串形态 working');
+  reply = { pid: 9999, status: { state: 'done' } };
+  assert.equal(sessionCanRecycle(ent), false, 'pid 不一致时保守不换代');
+  getFails = true;
+  assert.equal(sessionCanRecycle(ent), false, '查询失败时保守不换代');
+  assert.equal(sessionCanRecycle({ pid: 4242 }), false, '缺少终端地址时保守不换代');
 });
 
 test('Herdr orphan is found by task label and workspace with a flat result', (t) => {

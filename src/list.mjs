@@ -29,18 +29,22 @@ function statusText(v) {
   return fmtMDHM(v.nxt);
 }
 
-// 单个任务的预热状态标签。创建者会话还开着时返回空串——任务原生投进创
-// 建者，无需预热；其余按 entry 的派生阶段给短标签。
-function warmTag(t, v, ent, liveSids, ws, cur) {
-  if (deps.creatorSessionAlive(t, liveSids)) return '';
-  if (ent) {
-    if (isCooling(ent, cur)) return '冷却中';
-    if (deps.trackedAlive(ent)) {
-      return ent.sessionId ? `预热中 ${ent.pid}` : `启动中 ${ent.pid}`;
+// 单个任务的预热状态标签。外部创建者会话（含 --resume）在线时返回空串，
+// 归属本代存活预热会话时照常展示「预热中」；其余按 entry 阶段给短标签。
+function warmTag(t, v, ent, liveSids, cur) {
+  const claudeEnt = ent?.executor === 'codex' ? null : ent;
+  const ownerIsOurs = deps.trackedAlive(claudeEnt)
+    && typeof claudeEnt?.sessionId === 'string'
+    && t.createdBySessionId === claudeEnt.sessionId;
+  if (!ownerIsOurs && deps.creatorSessionAlive(t, liveSids)) return '';
+  if (claudeEnt) {
+    if (isCooling(claudeEnt, cur)) return '冷却中';
+    if (deps.trackedAlive(claudeEnt)) {
+      return claudeEnt.sessionId ? `预热中 ${claudeEnt.pid}` : `启动中 ${claudeEnt.pid}`;
     }
-    if (typeof ent.sessionId === 'string'
-        && (liveSids.has(ent.sessionId))) return '终端接管';
-    if ((ent.fails ?? 0) > 0) return `失败${ent.fails}次`;
+    if (!claudeEnt.cooldownUntil && (claudeEnt.fails ?? 0) > 0) {
+      return `失败${claudeEnt.fails}次`;
+    }
   }
   return v.wanted ? '待预热' : '';
 }
@@ -49,7 +53,8 @@ function codexTag(ent, cur, v) {
   if (!ent || ent.executor !== 'codex') return '';
   if (isCooling(ent, cur)) return '冷却中';
   if (Number.isSafeInteger(ent.pendingSlot)) {
-    return (ent.fails ?? 0) > 0 ? `待投失败${ent.fails}次` : '待投递';
+    return !ent.cooldownUntil && (ent.fails ?? 0) > 0
+      ? `待投失败${ent.fails}次` : '待投递';
   }
   return codexDeliveryCovers(ent, v.nxt) ? '已投递' : '';
 }
@@ -87,7 +92,7 @@ export async function cmdList(args) {
         t,
         tag: key === null ? '无ID不调度'
           : executor === 'codex' ? codexTag(ent, cur, v)
-            : warmTag(t, v, ent, liveSids, ws, cur),
+            : warmTag(t, v, ent, liveSids, cur),
       };
     });
     // 错过待补执行排最前，然后按下次时间升序，一年内无安排的垫底，无效

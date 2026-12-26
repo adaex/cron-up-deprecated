@@ -195,8 +195,8 @@ export function taskKey(t) {
 }
 
 // 任务的稳定内容签名：只含不会被我们与调度器改动的字段。改小 id、盖印改
-// createdBy*、执行改 lastFiredAt、续期加 permanent 都不改变签名，用于认回
-// 任务文件已改号而 state 尚未落盘的崩溃窗口。
+// createdBy*、执行改 lastFiredAt、续期加 permanent 都不改变签名，用于识别
+// 同一任务 ID 的内容是否被修改（如重置 Codex 投递去重标记）。
 export function taskSig(t) {
   return JSON.stringify([
     t?.cron ?? null,
@@ -312,10 +312,21 @@ function taskNeedsMinify(t, maxN) {
   return n === null || n > maxN;
 }
 
+// 任务列表里是否存在可以改小的唯一键周期任务。patrol 与 maintainWorkspace
+// 共用同一判据：无需改号时，巡检不必查询 Herdr 存活终端来补充排除名单。
+export function tasksNeedMinify(tasks) {
+  if (!Array.isArray(tasks)) return false;
+  const maxN = minTaskIdMaxN();
+  const taskGroups = groupTasksByKey(tasks);
+  return tasks.some((t) => taskNeedsMinify(t, maxN)
+    && taskGroups.get(taskKey(t))?.length === 1);
+}
+
 // 无条件把具有有效 id 的显式周期任务的大 id 改成未占用的小号，消除上游按
-// id 计算的投递偏移。只原地修改 tasks，返回 {changed,idChanges} 供巡检同步
-// state、pending 与 Herdr 标签；写盘仍由 maintainWorkspace 合并完成。
-// reservedIds 排除不在当前任务文件里的 state 键，避免新任务继承旧会话。
+// id 计算的投递偏移。只原地修改 tasks，返回 {changed,idChanges} 供巡检记
+// 录改号日志；写盘仍由 maintainWorkspace 合并完成。
+// reservedIds 排除不在当前任务文件里的 state 键与存活 Herdr 终端 id，避免
+// 新任务与旧会话撞号。
 // - 一次性任务、无有效 id 和没有 recurring 标志的手写条目不碰；
 // - 已达标的小号（含 00000000）原样保留，第二轮起字节级不动；
 // - 空号分配考虑文件内全部任务，包括一次性任务；
@@ -367,8 +378,8 @@ export function minifyIds(tasks, reservedIds = []) {
 // reown 形状：Map<taskKey, {sessionId, pid, procStart}>，键是调用方读到的
 // 改号前任务键。minify 后先翻译成新键再盖印，返回的 reownedTasks 也使用新键。
 // 同一个 taskKey 对应多条任务时无法唯一映射，这些键跳过盖印；minify 同样跳过。
-// reservedIds 是调用方仍需保留的 state 键。minify=false 只供同轮补盖：首轮
-// 维护已负责改号和迁移，补盖若再次改号会绕过 state/pending/Herdr 同步。
+// reservedIds 是调用方需要排除的已占用 id。minify=false 只供同轮归属补
+// 盖：首轮维护已完成改号，补盖阶段只写归属、不再改号。
 export function maintainWorkspace(
   taskfile, { reown = null, minify = true, reservedIds = [] } = {},
 ) {
@@ -400,9 +411,7 @@ export function maintainWorkspace(
       renewed += 1;
     }
   }
-  const minIdMaxN = minTaskIdMaxN();
-  const mayMinify = minify
-    && doc.tasks.some((t) => taskNeedsMinify(t, minIdMaxN));
+  const mayMinify = minify && tasksNeedMinify(doc.tasks);
   const { changed: minified, idChanges } = mayMinify
     ? minifyIds(doc.tasks, reservedIds)
     : { changed: 0, idChanges: [] };

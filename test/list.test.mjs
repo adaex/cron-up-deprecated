@@ -103,6 +103,16 @@ test('Codex pending delivery shows its failure count without a Claude warmup tag
   assert.ok(out.includes(`${s.WS}  ·  Codex`), out);
   assert.ok(row.endsWith('[待投失败2次]'), out);
   assert.ok(!out.includes('待预热'), out);
+
+  const expired = await s.render([makeTask({ prompt: 'Codex 冷却到期' })], {
+    state: { '00000001': {
+      executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 3,
+      cooldownUntil: Math.floor(Date.now() / 1000) - 60,
+    } },
+  });
+  const expiredRow = s.lines.find((line) => line.includes('Codex 冷却到期'));
+  assert.ok(expiredRow.endsWith('[待投递]'), expired);
+  assert.ok(!expiredRow.includes('待投失败3次'), expired);
 });
 
 test('Codex recurring task does not label the next slot with an older delivery', async (t) => {
@@ -335,8 +345,8 @@ test('invalid workspace model config is visible in list', async (t) => {
 
 // ---- 逐任务预热标签 ----
 
-const WARM_TASK = () => makeTask({ id: '00000001', prompt: '日报',
-  createdBySessionId: 'dead-creator' });
+const WARM_TASK = (over = {}) => makeTask({ id: '00000001', prompt: '日报',
+  createdBySessionId: 'dead-creator', ...over });
 
 test('warm tag: live creator session shows no tag even when wanted', async (t) => {
   const s = await setup(t);
@@ -348,10 +358,10 @@ test('warm tag: live creator session shows no tag even when wanted', async (t) =
   assert.ok(!out.includes('['));
 });
 
-test('warm tag: claimed live warmup shows its root pid', async (t) => {
+test('warm tag: claimed live warmup shows its root pid even after stamping', async (t) => {
   const s = await setup(t);
   s.alive.add(4242);
-  const out = await s.render([WARM_TASK()], {
+  const out = await s.render([WARM_TASK({ createdBySessionId: 'sid-warm' })], {
     state: {
       '00000001': {
         ws: s.WS, taskId: '00000001', pid: 4242, procStart: 'start-4242',
@@ -377,10 +387,36 @@ test('warm tag: alive but unregistered shows spawning', async (t) => {
   assert.ok(out.includes('[启动中 4242]'), out);
 });
 
-test('warm tag: resumed bare claude shows terminal takeover', async (t) => {
+test('warm tag: ignores expired cooldown and leftover Codex entries', async (t) => {
   const s = await setup(t);
-  // root pid 已不在 alive（4242 不加入），同 sid 的裸 claude 在登记里。
-  const out = await s.render([WARM_TASK()], {
+  s.alive.add(4242);
+  const expired = await s.render([WARM_TASK({ cron: '30 3 1 1 *' })], {
+    state: {
+      '00000001': {
+        ws: s.WS, taskId: '00000001', pid: null,
+        fails: 3, cooldownUntil: Math.floor(Date.now() / 1000) - 60,
+      },
+    },
+  });
+  assert.ok(!expired.includes('失败3次'), expired);
+  assert.ok(!expired.includes('冷却中'), expired);
+
+  const codexLeftover = await s.render([WARM_TASK()], {
+    state: {
+      '00000001': {
+        ws: s.WS, taskId: '00000001', executor: 'codex',
+        pid: 4242, procStart: 'start-4242', startedAt: 1, fails: 0,
+      },
+    },
+  });
+  assert.ok(!codexLeftover.includes('启动中'), codexLeftover);
+  assert.ok(codexLeftover.includes('[待预热]'), codexLeftover);
+});
+
+test('warm tag: resumed bare claude is treated as live creator with no tag', async (t) => {
+  const s = await setup(t);
+  // root pid 已不在 alive（4242 不加入），同 sid 的裸 claude 在登记里且任务已归属它。
+  const out = await s.render([WARM_TASK({ createdBySessionId: 'sid-warm' })], {
     state: {
       '00000001': {
         ws: s.WS, taskId: '00000001', pid: 4242, procStart: 'start-4242',
@@ -389,7 +425,8 @@ test('warm tag: resumed bare claude shows terminal takeover', async (t) => {
     },
     live: [sessionDetail({ pid: 9001, sessionId: 'sid-warm' })],
   });
-  assert.ok(out.includes('[终端接管]'), out);
+  assert.ok(!out.includes('待预热'), out);
+  assert.ok(!out.includes('预热中'), out);
 });
 
 test('warm tag: cooling entry', async (t) => {
